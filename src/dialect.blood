@@ -1,0 +1,471 @@
+/// Dialect definitions, SQL-to-Blood type mapping, and deterministic identifier conversion.
+namespace bsqlc;
+
+/// Target SQL dialect engine.
+@derive(Copy, Eq, Show)
+pub enum Engine {
+    Postgresql,
+    Mysql,
+    Sqlite,
+}
+
+/// Parse an engine string from `bsqlc.toml` or CLI flags.
+pub fn Engine.parse(raw: str) -> Option<Engine> {
+    let lower: str = ascii_lower(raw.trim())
+    if lower == "postgresql" || lower == "postgres" || lower == "pg" {
+        .Some(.Postgresql)
+    } else if lower == "mysql" || lower == "mariadb" {
+        .Some(.Mysql)
+    } else if lower == "sqlite" || lower == "sqlite3" {
+        .Some(.Sqlite)
+    } else {
+        .None
+    }
+}
+
+/// Canonical lowercase name of `engine`.
+pub fn Engine.canonical_name(engine: Engine) -> str {
+    match engine {
+        .Postgresql => "postgresql",
+        .Mysql => "mysql",
+        .Sqlite => "sqlite",
+    }
+}
+
+/// Resolved Blood type with nullability and custom-type flag.
+@derive(Eq, Show)
+pub struct BloodType {
+    pub name: str,
+    pub nullable: bool,
+    pub is_custom: bool = false,
+}
+
+/// Render `t` as a Blood type expression (wrapping in `Option<...>` when nullable).
+pub fn BloodType.render(t: BloodType) -> str {
+    if t.nullable { "Option<${t.name}>" } else { t.name.clone() }
+}
+
+/// Render `t` as a slice parameter type (`[T]`) or `Vec<T>` for struct fields.
+pub fn BloodType.render_slice_param(t: BloodType) -> str {
+    "[${t.name}]"
+}
+
+/// Render `t` as an owned vector type (`Vec<T>`) for `*Params` struct fields.
+pub fn BloodType.render_vec_field(t: BloodType) -> str {
+    "Vec<${t.name}>"
+}
+
+/// Return true when `name` is one of `pkg/sql`'s built-in `Param`/`ToVal` scalar types.
+pub fn is_builtin_sql_type(name: str) -> bool {
+    name == "bool"
+        || name == "i8" || name == "i16" || name == "i32" || name == "i64"
+        || name == "u8" || name == "u16" || name == "u32" || name == "u64"
+        || name == "f32" || name == "f64"
+        || name == "str" || name == "Vec<u8>"
+}
+
+/// Lowercase ASCII bytes of `s`, preserving non-ASCII bytes unchanged.
+pub fn ascii_lower(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() ?? s.clone()
+}
+
+/// Uppercase ASCII bytes of `s`, preserving non-ASCII bytes unchanged.
+pub fn ascii_upper(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 'a' && c <= 'z' {
+            b.push_byte(c - 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() ?? s.clone()
+}
+
+/// Collapse runs of ASCII whitespace into single spaces and trim edges.
+pub fn collapse_ws(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let in_ws: bool = true
+    for i in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            if !in_ws {
+                b.push_byte(' ')
+                in_ws = true
+            }
+        } else {
+            b.push_byte(c)
+            in_ws = false
+        }
+    }
+    let out: str = b.to_str() ?? s.clone()
+    out.trim()
+}
+
+priv fn is_ascii_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn is_ascii_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_ascii_alnum(c: u8) -> bool {
+    is_ascii_alpha(c) || is_ascii_digit(c)
+}
+
+/// Convert `s` (snake_case, kebab-case, camelCase, or space-separated) to `PascalCase`.
+pub fn to_pascal_case(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let cap_next: bool = true
+    for i in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        if !is_ascii_alnum(c) {
+            cap_next = true
+        } else if cap_next {
+            if c >= 'a' && c <= 'z' {
+                b.push_byte(c - 32u8)
+            } else {
+                b.push_byte(c)
+            }
+            cap_next = false
+        } else {
+            b.push_byte(c)
+        }
+    }
+    let raw: str = b.to_str() ?? ""
+    if raw.len() == 0u64 {
+        "Unnamed"
+    } else if is_ascii_digit(raw.byte(0u64)) {
+        "T${raw}"
+    } else {
+        raw
+    }
+}
+
+/// Convert `s` (PascalCase, camelCase, kebab-case, or mixed) to `snake_case`.
+pub fn to_snake_case(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 4u64)
+    let prev_lower_or_digit: bool = false
+    let prev_upper: bool = false
+    let prev_sep: bool = true
+    let n: u64 = s.len()
+    for i in 0u64..n {
+        let c: u8 = s.byte(i)
+        if !is_ascii_alnum(c) {
+            if !prev_sep && b.len() > 0u64 {
+                b.push_byte('_')
+                prev_sep = true
+            }
+            prev_lower_or_digit = false
+            prev_upper = false
+        } else if c >= 'A' && c <= 'Z' {
+            let next_is_lower: bool = i + 1u64 < n && s.byte(i + 1u64) >= 'a' && s.byte(i + 1u64) <= 'z'
+            if !prev_sep && (prev_lower_or_digit || (prev_upper && next_is_lower)) {
+                b.push_byte('_')
+            }
+            b.push_byte(c + 32u8)
+            prev_lower_or_digit = false
+            prev_upper = true
+            prev_sep = false
+        } else {
+            b.push_byte(c)
+            prev_lower_or_digit = true
+            prev_upper = false
+            prev_sep = false
+        }
+    }
+    let out: str = b.to_str() ?? ""
+    // Strip trailing underscore if any
+    let end: u64 = out.len()
+    while end > 0u64 && out.byte(end - 1u64) == '_' {
+        end -= 1u64
+    }
+    let trimmed: str = if end == out.len() { out } else { out[0u64..end].clone() }
+    if trimmed.len() == 0u64 {
+        "unnamed"
+    } else if is_ascii_digit(trimmed.byte(0u64)) {
+        "col_${trimmed}"
+    } else {
+        trimmed
+    }
+}
+
+/// Simple, deterministic English singularizer for SQL table names (`users` -> `user`,
+/// `categories` -> `category`, `statuses` -> `status`, `addresses` -> `address`).
+pub fn singularize(table_name: str) -> str {
+    let lower: str = ascii_lower(table_name)
+    let n: u64 = lower.len()
+    if n <= 2u64 { return lower }
+    // Irregular plurals commonly used in schemas.
+    if lower == "people" { return "person" }
+    if lower == "children" { return "child" }
+    if lower == "data" || lower == "metadata" || lower == "media" || lower == "news" || lower == "series" || lower == "species" {
+        return lower
+    }
+    if lower.ends_with("_people") { return "${lower[0u64..n - 6u64]}person" }
+    if lower.ends_with("_children") { return "${lower[0u64..n - 8u64]}child" }
+    if lower.ends_with("ies") && n > 3u64 {
+        return "${lower[0u64..n - 3u64]}y"
+    }
+    if lower.ends_with("statuses") || lower.ends_with("addresses") || lower.ends_with("aliases") || lower.ends_with("indexes") {
+        return lower[0u64..n - 2u64].clone()
+    }
+    if (lower.ends_with("ches") || lower.ends_with("shes") || lower.ends_with("xes") || lower.ends_with("zes") || lower.ends_with("sses")) && n > 4u64 {
+        return lower[0u64..n - 2u64].clone()
+    }
+    if lower.ends_with("us") || lower.ends_with("ss") || lower.ends_with("is") || lower.ends_with("os") {
+        return lower
+    }
+    if lower.ends_with("s") {
+        return lower[0u64..n - 1u64].clone()
+    }
+    lower
+}
+
+/// Return true if `ident` is a Blood reserved keyword that must be escaped as `r#<ident>`.
+pub fn is_blood_keyword(ident: str) -> bool {
+    ident == "as" || ident == "assert" || ident == "break" || ident == "bundle"
+        || ident == "catch" || ident == "const" || ident == "continue" || ident == "defer"
+        || ident == "else" || ident == "ensures" || ident == "enum" || ident == "errdefer"
+        || ident == "extern" || ident == "fail" || ident == "fails" || ident == "false"
+        || ident == "fn" || ident == "for" || ident == "fork" || ident == "from"
+        || ident == "if" || ident == "impl" || ident == "in" || ident == "is"
+        || ident == "layer" || ident == "let" || ident == "linear" || ident == "loop"
+        || ident == "match" || ident == "mod" || ident == "move" || ident == "mut"
+        || ident == "namespace" || ident == "needs" || ident == "priv" || ident == "provide"
+        || ident == "pub" || ident == "ref" || ident == "requires" || ident == "return"
+        || ident == "self" || ident == "Self" || ident == "service" || ident == "shareable"
+        || ident == "struct" || ident == "test" || ident == "trait" || ident == "true"
+        || ident == "try" || ident == "type" || ident == "use" || ident == "view"
+        || ident == "where" || ident == "while"
+}
+
+/// Escape `ident` for use as a Blood identifier (field, variable, or function name).
+pub fn escape_blood_ident(ident: str) -> str {
+    let cleaned: str = to_snake_case(ident)
+    if is_blood_keyword(cleaned) {
+        "r#${cleaned}"
+    } else {
+        cleaned
+    }
+}
+
+/// Escape `raw` as a double-quoted Blood string literal (escaping `\`, `"`, `$` as `$$`,
+/// `\n`, `\r`, `\t`).
+pub fn quote_blood_str(raw: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len() + 8u64)
+    b.push_byte('"')
+    for i in 0u64..raw.len() {
+        let c: u8 = raw.byte(i)
+        if c == '\\' {
+            b.push_str("\\\\")
+        } else if c == '"' {
+            b.push_str("\\\"")
+        } else if c == '$' {
+            b.push_str("$$")
+        } else if c == '\n' {
+            b.push_str("\\n")
+        } else if c == '\r' {
+            b.push_str("\\r")
+        } else if c == '\t' {
+            b.push_str("\\t")
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.push_byte('"')
+    b.to_str() ?? "\"\""
+}
+
+/// Strip parenthesized type arguments from a normalized lowercase SQL type, e.g.
+/// `"varchar(255)"` -> `"varchar"`, `"decimal(10, 2) unsigned"` -> `"decimal unsigned"`.
+pub fn strip_sql_type_params(lower_type: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(lower_type.len())
+    let depth: u64 = 0u64
+    for i in 0u64..lower_type.len() {
+        let c: u8 = lower_type.byte(i)
+        if c == '(' {
+            depth += 1u64
+        } else if c == ')' {
+            if depth > 0u64 { depth -= 1u64 }
+        } else if depth == 0u64 {
+            b.push_byte(c)
+        }
+    }
+    collapse_ws(b.to_str() ?? lower_type.clone())
+}
+
+/// Map a SQL type string to a Blood type according to `engine`, declared PostgreSQL enums,
+/// and user-configured `overrides`.
+pub fn map_sql_type(
+    engine: Engine,
+    raw_sql_type: str,
+    nullable: bool,
+    enum_names: Vec<str>,
+    overrides: Vec<TypeOverride>,
+    table_name: str,
+    col_name: str,
+) -> BloodType {
+    let norm_full: str = collapse_ws(ascii_lower(raw_sql_type))
+    let norm_base: str = strip_sql_type_params(norm_full)
+    let fq_col: str = if table_name.len() > 0u64 && col_name.len() > 0u64 {
+        "${ascii_lower(table_name)}.${ascii_lower(col_name)}"
+    } else {
+        ""
+    }
+    // 1. Check column-specific overrides first.
+    if fq_col.len() > 0u64 {
+        for i in 0u64..overrides.len() {
+            if overrides[i].column is .Some(c) && ascii_lower(c) == fq_col {
+                let eff_null: bool = overrides[i].nullable ?? nullable
+                return BloodType {
+                    name: overrides[i].blood_type.clone(),
+                    nullable: eff_null,
+                    is_custom: !is_builtin_sql_type(overrides[i].blood_type),
+                }
+            }
+        }
+    }
+    // 2. Check db_type overrides (exact normalized or base without params).
+    for i in 0u64..overrides.len() {
+        if overrides[i].db_type is .Some(dt) {
+            let norm_dt: str = collapse_ws(ascii_lower(dt))
+            if norm_dt == norm_full || norm_dt == norm_base {
+                let eff_null: bool = overrides[i].nullable ?? nullable
+                return BloodType {
+                    name: overrides[i].blood_type.clone(),
+                    nullable: eff_null,
+                    is_custom: !is_builtin_sql_type(overrides[i].blood_type),
+                }
+            }
+        }
+    }
+    // 3. Check PostgreSQL / schema custom ENUM types.
+    // Strip optional schema prefix (e.g. `public.order_status` -> `order_status`).
+    let bare_type: str = strip_schema_prefix(norm_base)
+    for i in 0u64..enum_names.len() {
+        if ascii_lower(enum_names[i]) == bare_type || ascii_lower(to_pascal_case(enum_names[i])) == bare_type {
+            return BloodType {
+                name: to_pascal_case(enum_names[i]),
+                nullable,
+                is_custom: true,
+            }
+        }
+    }
+    // 4. Dialect-specific built-in SQL type mapping.
+    let mapped: str = match engine {
+        .Postgresql => map_pg_type(norm_full, norm_base),
+        .Mysql => map_mysql_type(norm_full, norm_base),
+        .Sqlite => map_sqlite_type(norm_full, norm_base),
+    }
+    BloodType { name: mapped, nullable, is_custom: false }
+}
+
+priv fn strip_schema_prefix(name: str) -> str {
+    let dot: Option<u64> = .None
+    for i in 0u64..name.len() {
+        if name.byte(i) == '.' { dot = .Some(i) }
+    }
+    if dot is .Some(idx) && idx + 1u64 < name.len() {
+        name[idx + 1u64..name.len()].clone()
+    } else {
+        name.clone()
+    }
+}
+
+priv fn map_pg_type(full: str, base: str) -> str {
+    // Strip array suffix `[]` — represent PG arrays as JSON/text unless overridden.
+    if base.ends_with("[]") { return "str" }
+    if base == "bool" || base == "boolean" { return "bool" }
+    if base == "smallint" || base == "int2" || base == "smallserial" || base == "serial2" {
+        return "i16"
+    }
+    if base == "int" || base == "int4" || base == "integer" || base == "serial" || base == "serial4" {
+        return "i32"
+    }
+    if base == "bigint" || base == "int8" || base == "bigserial" || base == "serial8" {
+        return "i64"
+    }
+    if base == "real" || base == "float4" { return "f32" }
+    if base == "double precision" || base == "float8" || base == "double" || base == "float" {
+        return "f64"
+    }
+    if base == "bytea" { return "Vec<u8>" }
+    if base == "text" || base == "varchar" || base == "char" || base == "character"
+        || base == "character varying" || base == "bpchar" || base == "citext" || base == "name"
+        || base == "uuid" || base == "json" || base == "jsonb" || base == "xml"
+        || base == "inet" || base == "cidr" || base == "macaddr" || base == "macaddr8"
+        || base == "date" || base == "time" || base == "timetz"
+        || base == "time with time zone" || base == "time without time zone"
+        || base == "timestamp" || base == "timestamptz"
+        || base == "timestamp with time zone" || base == "timestamp without time zone"
+        || base == "interval" || base == "numeric" || base == "decimal" || base == "money"
+        || full.starts_with("varchar") || full.starts_with("character") {
+        return "str"
+    }
+    "str"
+}
+
+priv fn map_mysql_type(full: str, base: str) -> str {
+    let is_unsigned: bool = base.contains("unsigned")
+    let clean: str = collapse_ws(base.replace("unsigned", "").replace("signed", "").replace("zerofill", ""))
+    // MySQL idiom: TINYINT(1) is boolean.
+    if full == "tinyint(1)" || full == "tinyint(1) unsigned" || clean == "bool" || clean == "boolean" || clean == "bit" {
+        return "bool"
+    }
+    if clean == "tinyint" {
+        return if is_unsigned { "u8" } else { "i8" }
+    }
+    if clean == "smallint" {
+        return if is_unsigned { "u16" } else { "i16" }
+    }
+    if clean == "mediumint" || clean == "int" || clean == "integer" {
+        return if is_unsigned { "u32" } else { "i32" }
+    }
+    if clean == "bigint" || clean == "serial" {
+        return if is_unsigned { "u64" } else { "i64" }
+    }
+    if clean == "float" { return "f32" }
+    if clean == "double" || clean == "double precision" || clean == "real" { return "f64" }
+    if clean == "blob" || clean == "tinyblob" || clean == "mediumblob" || clean == "longblob"
+        || clean == "binary" || clean == "varbinary" {
+        return "Vec<u8>"
+    }
+    "str"
+}
+
+priv fn map_sqlite_type(full: str, base: str) -> str {
+    if base == "bool" || base == "boolean" || full == "tinyint(1)" {
+        return "bool"
+    }
+    if base == "blob" || base == "bytea" || base == "binary" || base == "varbinary" {
+        return "Vec<u8>"
+    }
+    // SQLite type affinity rules (https://www.sqlite.org/datatype3.html):
+    if base.contains("int") {
+        return "i64"
+    }
+    if base.contains("char") || base.contains("clob") || base.contains("text")
+        || base == "json" || base == "uuid" || base == "date" || base == "datetime"
+        || base == "timestamp" || base == "numeric" || base == "decimal" {
+        return "str"
+    }
+    if base.contains("blob") {
+        return "Vec<u8>"
+    }
+    if base.contains("real") || base.contains("floa") || base.contains("doub") {
+        return "f64"
+    }
+    "str"
+}

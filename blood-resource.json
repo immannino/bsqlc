@@ -1,0 +1,24 @@
+{
+  "name": "bsqlc",
+  "version": "0.1.0",
+  "kind": "tool",
+  "description": "Predictable, type-safe SQL-to-Blood code generator targeting PostgreSQL, MySQL, and SQLite",
+  "repository": "https://github.com/immannino/bsqlc",
+  "license": "MIT",
+  "toolchain": "0.0.25",
+  "entry": "bsqlc.main",
+  "ffi": false,
+  "capabilities": ["Env", "Fs", "Stdio"],
+  "dialects": ["postgresql", "mysql", "sqlite"],
+  "keywords": [
+    "blood",
+    "sql",
+    "sqlc",
+    "codegen",
+    "postgresql",
+    "mysql",
+    "sqlite",
+    "type-safe",
+    "database"
+  ]
+}

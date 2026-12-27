@@ -1,0 +1,1832 @@
+/// SQL query annotation parser, CTE/JOIN/projection analyzer, and parameter/result type resolver.
+namespace bsqlc;
+
+/// Query execution command from `-- name: <Name> :<cmd>`.
+@derive(Copy, Eq, Show)
+pub enum QueryCmd {
+    One,
+    Opt,
+    Many,
+    Exec,
+    ExecRows,
+    ReturningOne,
+    ReturningOpt,
+    ReturningAll,
+}
+
+/// Parse `:cmd` annotation string (with or without leading `:`).
+pub fn QueryCmd.parse(raw: str) -> Option<QueryCmd> {
+    let s: str = ascii_lower(raw.trim())
+    let clean: str = if s.starts_with(":") { s[1u64..s.len()].clone() } else { s }
+    if clean == "one" { .Some(.One) }
+    else if clean == "opt" { .Some(.Opt) }
+    else if clean == "many" { .Some(.Many) }
+    else if clean == "exec" { .Some(.Exec) }
+    else if clean == "execrows" { .Some(.ExecRows) }
+    else if clean == "returning_one" { .Some(.ReturningOne) }
+    else if clean == "returning_opt" { .Some(.ReturningOpt) }
+    else if clean == "returning_all" { .Some(.ReturningAll) }
+    else { .None }
+}
+
+/// Canonical annotation name (e.g. `":one"`).
+pub fn QueryCmd.as_str(cmd: QueryCmd) -> str {
+    match cmd {
+        .One => ":one",
+        .Opt => ":opt",
+        .Many => ":many",
+        .Exec => ":exec",
+        .ExecRows => ":execrows",
+        .ReturningOne => ":returning_one",
+        .ReturningOpt => ":returning_opt",
+        .ReturningAll => ":returning_all",
+    }
+}
+
+/// Return true if `cmd` returns rows (or a scalar) rather than only executing.
+pub fn QueryCmd.returns_rows(cmd: QueryCmd) -> bool {
+    !(cmd is .Exec) && !(cmd is .ExecRows)
+}
+
+/// Return true if `cmd` is one of `:returning_*`.
+pub fn QueryCmd.is_returning(cmd: QueryCmd) -> bool {
+    (cmd is .ReturningOne) || (cmd is .ReturningOpt) || (cmd is .ReturningAll)
+}
+
+/// Top-level SQL statement kind detected for a query.
+@derive(Copy, Eq, Show)
+pub enum StmtKind {
+    Select,
+    Insert,
+    Update,
+    Delete,
+    Other,
+}
+
+/// Raw annotated query parsed from a `.sql` query file before schema resolution.
+@derive(Eq, Show)
+pub struct RawQuery {
+    pub name: str,
+    pub cmd: QueryCmd,
+    pub sql: str,
+    pub doc_lines: Vec<str>,
+    pub file: str,
+    pub line: u64,
+}
+
+/// One resolved input parameter of a query.
+@derive(Eq, Show)
+pub struct QueryParam {
+    pub index: u64,
+    pub pos_num: u64,
+    pub name: str,
+    pub explicit_name: bool,
+    pub blood_type: BloodType,
+    pub type_inferred: bool,
+    pub forced_nullable: bool,
+    pub is_slice: bool,
+}
+
+/// One resolved output column of a query.
+@derive(Eq, Show)
+pub struct ResultColumn {
+    pub sql_name: str,
+    pub field_name: str,
+    pub blood_type: BloodType,
+}
+
+/// One piece of a compiled query template for `sql.QueryBuilder`.
+@derive(Eq, Show)
+pub enum SqlPiece {
+    Lit { text: str },
+    BindParam { param_index: u64 },
+    BindSlice { param_index: u64 },
+}
+
+/// Static analysis flags recorded for `bsqlc vet`.
+@derive(Copy, Eq, Show)
+pub struct QueryFlags {
+    pub stmt_kind: StmtKind = .Other,
+    pub has_where: bool = false,
+    pub has_order_by: bool = false,
+    pub has_limit: bool = false,
+    pub has_returning: bool = false,
+    pub used_select_star: bool = false,
+    pub used_dollar_param: bool = false,
+    pub used_double_colon: bool = false,
+    pub used_ilike: bool = false,
+    pub has_invalid_zero_param: bool = false,
+    pub max_pos_param: u64 = 0u64,
+}
+
+/// Fully analyzed query ready for validation and Blood code generation.
+@derive(Eq, Show)
+pub struct AnalyzedQuery {
+    pub name: str,
+    pub fn_name: str,
+    pub cmd: QueryCmd,
+    pub file: str,
+    pub line: u64,
+    pub doc_lines: Vec<str>,
+    pub raw_sql: str,
+    pub pieces: Vec<SqlPiece>,
+    pub params: Vec<QueryParam>,
+    pub columns: Vec<ResultColumn>,
+    pub matched_model: Option<str>,
+    pub flags: QueryFlags,
+}
+
+/// One table or CTE in a query's active `FROM` / `JOIN` scope.
+priv struct ScopeTable {
+    priv alias: str,
+    priv table: TableDef,
+    priv join_nullable: bool,
+}
+
+/// One parameter token span inside the query SQL.
+@derive(Copy)
+priv struct ParamOccurrence {
+    priv start_tok: u64,
+    priv end_tok: u64,
+    priv start_byte: u64,
+    priv end_byte: u64,
+    priv param_index: u64,
+    priv is_slice: bool,
+}
+
+/// Parse all `-- name: <Name> :<cmd>` query blocks from a `.sql` query file.
+pub fn parse_query_file(file: str, source: str) -> (Vec<RawQuery>, Vec<Diagnostic>) {
+    let queries: Vec<RawQuery> = []
+    let diags: Vec<Diagnostic> = []
+    let lines: Vec<str> = source.lines()
+
+    let cur_name: Option<str> = .None
+    let cur_cmd: QueryCmd = .Exec
+    let cur_line: u64 = 0u64
+    let cur_docs: Vec<str> = []
+    let cur_sql_lines: Vec<str> = []
+    let pending_docs: Vec<str> = []
+
+    for idx in 0u64..lines.len() {
+        let line_no: u64 = idx + 1u64
+        let raw_line: str = lines[idx]
+        let trimmed: str = raw_line.trim()
+
+        if trimmed.starts_with("--") {
+            let comment_body: str = trimmed[2u64..trimmed.len()].trim()
+            let lower_body: str = ascii_lower(comment_body)
+            if lower_body.starts_with("name:") {
+                // Flush previous query if any; peel trailing doc comments belonging to this new query.
+                if cur_name is .Some(prev_name) {
+                    let peeled_docs: Vec<str> = peel_trailing_doc_comments(mut cur_sql_lines)
+                    for d in 0u64..peeled_docs.len() { pending_docs.push(peeled_docs[d].clone()) }
+                    let sql_text: str = trim_sql_body(std.text.join(cur_sql_lines, "\n"))
+                    if sql_text.len() == 0u64 {
+                        diags.push(Diagnostic {
+                            severity: .Error,
+                            code: "empty_query",
+                            file: file.clone(),
+                            line: cur_line,
+                            query_name: prev_name.clone(),
+                            message: "query '${prev_name}' has an empty SQL body",
+                        })
+                    } else {
+                        queries.push(RawQuery {
+                            name: prev_name.clone(),
+                            cmd: cur_cmd,
+                            sql: sql_text,
+                            doc_lines: cur_docs,
+                            file: file.clone(),
+                            line: cur_line,
+                        })
+                    }
+                    cur_name = .None
+                    cur_sql_lines = []
+                    cur_docs = []
+                }
+
+                // Parse `-- name: <Name> :<cmd>`
+                let rest: str = comment_body[5u64..comment_body.len()].trim()
+                let parts: Vec<str> = split_ws_tokens(rest)
+                if parts.len() < 2u64 {
+                    diags.push(Diagnostic {
+                        severity: .Error,
+                        code: "invalid_annotation",
+                        file: file.clone(),
+                        line: line_no,
+                        message: "expected '-- name: <QueryName> :<cmd>'",
+                    })
+                    pending_docs = []
+                    continue
+                }
+                let qname: str = parts[0u64].clone()
+                let .Some(qcmd) = QueryCmd.parse(parts[1u64]) else {
+                    diags.push(Diagnostic {
+                        severity: .Error,
+                        code: "invalid_command",
+                        file: file.clone(),
+                        line: line_no,
+                        query_name: qname,
+                        message: "unknown query command '${parts[1u64]}' (expected :one, :opt, :many, :exec, :execrows, :returning_one, :returning_opt, or :returning_all)",
+                    })
+                    pending_docs = []
+                    continue
+                }
+                cur_name = .Some(qname)
+                cur_cmd = qcmd
+                cur_line = line_no
+                cur_docs = pending_docs
+                pending_docs = []
+                cur_sql_lines = []
+                continue
+            } else if cur_name is .None {
+                // Collect doc comment lines immediately preceding `-- name:`.
+                if comment_body.len() > 0u64 {
+                    pending_docs.push(comment_body)
+                }
+                continue
+            } else {
+                // Comment inside query body — keep as SQL comment (or if before any SQL lines, keep).
+                cur_sql_lines.push(raw_line.clone())
+                continue
+            }
+        }
+
+        if trimmed.len() == 0u64 {
+            if cur_name is .None {
+                pending_docs = []
+            } else {
+                cur_sql_lines.push("")
+            }
+        } else if cur_name is .Some(_) {
+            cur_sql_lines.push(raw_line.clone())
+        } else {
+            pending_docs = []
+        }
+    }
+
+    if cur_name is .Some(prev_name) {
+        let sql_text: str = trim_sql_body(std.text.join(cur_sql_lines, "\n"))
+        if sql_text.len() == 0u64 {
+            diags.push(Diagnostic {
+                severity: .Error,
+                code: "empty_query",
+                file: file.clone(),
+                line: cur_line,
+                query_name: prev_name.clone(),
+                message: "query '${prev_name}' has an empty SQL body",
+            })
+        } else {
+            queries.push(RawQuery {
+                name: prev_name.clone(),
+                cmd: cur_cmd,
+                sql: sql_text,
+                doc_lines: cur_docs,
+                file: file.clone(),
+                line: cur_line,
+            })
+        }
+    }
+
+    (queries, diags)
+}
+
+priv fn peel_trailing_doc_comments(mut sql_lines: Vec<str>) -> Vec<str> {
+    let docs_rev: Vec<str> = []
+    // Peel contiguous `-- ...` comment lines immediately preceding `-- name:`.
+    while sql_lines.len() > 0u64 {
+        let last: str = sql_lines[sql_lines.len() - 1u64].trim()
+        if last.starts_with("--") {
+            let body: str = last[2u64..last.len()].trim()
+            if body.len() > 0u64 {
+                docs_rev.push(body)
+            }
+            let popped: Option<str> = try { .Some(sql_lines.pop()?) } catch { NotFound { .. } => .None }
+            if popped is .None { break }
+        } else {
+            break
+        }
+    }
+    // Also trim trailing blank lines left behind before the peeled doc comments.
+    while sql_lines.len() > 0u64 && sql_lines[sql_lines.len() - 1u64].trim().len() == 0u64 {
+        let popped: Option<str> = try { .Some(sql_lines.pop()?) } catch { NotFound { .. } => .None }
+        if popped is .None { break }
+    }
+    let docs: Vec<str> = Vec.with_capacity<str>(docs_rev.len())
+    let k: u64 = docs_rev.len()
+    while k > 0u64 {
+        k -= 1u64
+        docs.push(docs_rev[k].clone())
+    }
+    docs
+}
+
+priv fn split_ws_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1u64 }
+        let start: u64 = i
+        while i < n && s.byte(i) != ' ' && s.byte(i) != '\t' { i += 1u64 }
+        if i > start { out.push(s[start..i].clone()) }
+    }
+    out
+}
+
+priv fn trim_sql_body(s: str) -> str {
+    let t: str = s.trim()
+    let end: u64 = t.len()
+    while end > 0u64 && (t.byte(end - 1u64) == ';' || t.byte(end - 1u64) == ' ' || t.byte(end - 1u64) == '\t' || t.byte(end - 1u64) == '\n' || t.byte(end - 1u64) == '\r') {
+        end -= 1u64
+    }
+    t[0u64..end].trim()
+}
+
+/// Analyze one parsed `RawQuery` against `cat` and `pkg`.
+pub fn analyze_query(pkg: SqlPackageConfig, cat: Catalog, raw: RawQuery) -> (AnalyzedQuery, Vec<Diagnostic>) {
+    let diags: Vec<Diagnostic> = []
+    let tokens: Vec<Token> = lex_sql(pkg.engine, raw.sql)
+    let flags: QueryFlags = QueryFlags {}
+
+    // 1. Scan parameters (`$1`, `?`, `?1`, `sqlc.arg(...)`, `sqlc.narg(...)`, `sqlc.slice(...)`).
+    let params: Vec<QueryParam> = []
+    let occs: Vec<ParamOccurrence> = scan_params(tokens, raw.sql, mut params, mut flags)
+
+    // Check for SQLite/MySQL flags like `::` or `ILIKE`.
+    for i in 0u64..tokens.len() {
+        if tokens[i].kind is .DoubleColon { flags.used_double_colon = true }
+        if tokens[i].is_kw("ILIKE") { flags.used_ilike = true }
+    }
+
+    // 2. Build SQL template pieces for `sql.QueryBuilder`.
+    let pieces: Vec<SqlPiece> = build_sql_pieces(raw.sql, occs)
+
+    // 3. Parse optional CTEs (`WITH [RECURSIVE] ...`) and find main statement start.
+    let cte_tables: Vec<TableDef> = []
+    let main_pos: u64 = 0u64
+    if tokens.len() > 0u64 && tokens[0u64].is_kw("WITH") {
+        main_pos = parse_ctes(pkg, cat, tokens, mut cte_tables, mut diags, raw)
+    }
+
+    // 4. Identify main statement kind and resolve tables/columns/parameters.
+    let scope: Vec<ScopeTable> = []
+    let columns: Vec<ResultColumn> = []
+    let enum_names: Vec<str> = cat.enum_names()
+
+    if main_pos < tokens.len() && tokens[main_pos].is_kw("SELECT") {
+        flags.stmt_kind = .Select
+        analyze_select_stmt(pkg, cat, cte_tables, tokens, main_pos, raw, mut scope, mut columns, mut flags, mut diags)
+    } else if main_pos < tokens.len() && tokens[main_pos].is_kw("INSERT") {
+        flags.stmt_kind = .Insert
+        analyze_insert_stmt(pkg, cat, cte_tables, tokens, main_pos, raw, occs, mut params, mut scope, mut columns, mut flags, mut diags)
+    } else if main_pos < tokens.len() && tokens[main_pos].is_kw("UPDATE") {
+        flags.stmt_kind = .Update
+        analyze_update_stmt(pkg, cat, cte_tables, tokens, main_pos, raw, occs, mut params, mut scope, mut columns, mut flags, mut diags)
+    } else if main_pos < tokens.len() && tokens[main_pos].is_kw("DELETE") {
+        flags.stmt_kind = .Delete
+        analyze_delete_stmt(pkg, cat, cte_tables, tokens, main_pos, raw, mut scope, mut columns, mut flags, mut diags)
+    }
+
+    // 5. Infer parameter names & types from casts, WHERE/ON/HAVING/LIMIT/OFFSET/IN/BETWEEN expressions.
+    infer_params_from_expressions(pkg, enum_names, tokens, occs, scope, mut params)
+
+    // 6. Finalize fallback parameter names and deduplicate.
+    finalize_param_names(mut params)
+
+    // 7. Match output columns against catalog tables to reuse table model structs when identical.
+    let matched_model: Option<str> = match_table_model(pkg, cat, columns)
+
+    let analyzed: AnalyzedQuery = AnalyzedQuery {
+        name: raw.name.clone(),
+        fn_name: escape_blood_ident(raw.name),
+        cmd: raw.cmd,
+        file: raw.file.clone(),
+        line: raw.line,
+        doc_lines: raw.doc_lines.clone(),
+        raw_sql: raw.sql.clone(),
+        pieces,
+        params,
+        columns,
+        matched_model,
+        flags,
+    }
+    (analyzed, diags)
+}
+
+/// Scan tokens for all bound parameter slots (`$N`, `?`, `?N`, `sqlc.arg`, `sqlc.narg`, `sqlc.slice`).
+priv fn scan_params(
+    tokens: Vec<Token>,
+    raw_sql: str,
+    mut params: Vec<QueryParam>,
+    mut flags: QueryFlags,
+) -> Vec<ParamOccurrence> {
+    let occs: Vec<ParamOccurrence> = []
+    let next_anon: u64 = 1u64
+    let i: u64 = 0u64
+    let n: u64 = tokens.len()
+
+    while i < n && !(tokens[i].kind is .Eof) {
+        // Check `sqlc.arg('x')`, `sqlc.narg('x')`, `sqlc.slice('x')`
+        if i + 4u64 < n && tokens[i].is_kw("SQLC") && (tokens[i + 1u64].kind is .Dot)
+            && (tokens[i + 2u64].is_kw("ARG") || tokens[i + 2u64].is_kw("NARG") || tokens[i + 2u64].is_kw("SLICE"))
+            && (tokens[i + 3u64].kind is .LParen) {
+            let macro_kind: str = ascii_upper(tokens[i + 2u64].text)
+            let is_narg: bool = macro_kind == "NARG"
+            let is_slice: bool = macro_kind == "SLICE"
+            let name_tok_idx: u64 = i + 4u64
+            let arg_name: str = if name_tok_idx < n && ((tokens[name_tok_idx].kind is .StringLit) || tokens[name_tok_idx].is_ident_like()) {
+                tokens[name_tok_idx].text.clone()
+            } else {
+                "arg"
+            }
+            // Find matching `)`
+            let close_idx: u64 = name_tok_idx
+            while close_idx < n && !(tokens[close_idx].kind is .RParen) && !(tokens[close_idx].kind is .Eof) {
+                close_idx += 1u64
+            }
+            let start_tok: u64 = i
+            let end_tok: u64 = if close_idx < n && (tokens[close_idx].kind is .RParen) { close_idx + 1u64 } else { close_idx }
+            let start_byte: u64 = tokens[start_tok].start
+            let end_byte: u64 = if end_tok > 0u64 && end_tok <= n { tokens[end_tok - 1u64].end } else { raw_sql.len() }
+
+            // If this is `IN (sqlc.slice('ids'))`, collapse the enclosing parens because `sql.list` emits `(?, ...)`.
+            if is_slice && start_tok > 0u64 && (tokens[start_tok - 1u64].kind is .LParen)
+                && end_tok < n && (tokens[end_tok].kind is .RParen) {
+                start_byte = tokens[start_tok - 1u64].start
+                end_byte = tokens[end_tok].end
+                start_tok -= 1u64
+                end_tok += 1u64
+            }
+
+            let pidx: u64 = find_or_add_named_param(mut params, arg_name, is_narg, is_slice)
+            occs.push(ParamOccurrence {
+                start_tok,
+                end_tok,
+                start_byte,
+                end_byte,
+                param_index: pidx,
+                is_slice,
+            })
+            i = end_tok
+            continue
+        }
+
+        // Positional parameter `$1` or `?1`
+        if tokens[i].kind is .PositionalParam {
+            let txt: str = tokens[i].text
+            if txt.starts_with("$") {
+                flags.used_dollar_param = true
+            }
+            let num_str: str = txt[1u64..txt.len()]
+            let pos_num: u64 = std.num.parse_u64(num_str) ?? 0u64
+            if pos_num == 0u64 {
+                flags.has_invalid_zero_param = true
+            }
+            if pos_num > flags.max_pos_param {
+                flags.max_pos_param = pos_num
+            }
+            let pidx: u64 = find_or_add_pos_param(mut params, pos_num)
+            occs.push(ParamOccurrence {
+                start_tok: i,
+                end_tok: i + 1u64,
+                start_byte: tokens[i].start,
+                end_byte: tokens[i].end,
+                param_index: pidx,
+                is_slice: false,
+            })
+            i += 1u64
+            continue
+        }
+
+        // Anonymous `?` parameter
+        if tokens[i].kind is .AnonParam {
+            let pos_num: u64 = next_anon
+            next_anon += 1u64
+            if pos_num > flags.max_pos_param {
+                flags.max_pos_param = pos_num
+            }
+            let pidx: u64 = find_or_add_pos_param(mut params, pos_num)
+            occs.push(ParamOccurrence {
+                start_tok: i,
+                end_tok: i + 1u64,
+                start_byte: tokens[i].start,
+                end_byte: tokens[i].end,
+                param_index: pidx,
+                is_slice: false,
+            })
+            i += 1u64
+            continue
+        }
+
+        i += 1u64
+    }
+
+    // Sort positional parameters in ascending `pos_num` order when all params are positional,
+    // and remap occurrence indices cleanly.
+    sort_positional_params(mut params, mut occs)
+    occs
+}
+
+priv fn find_or_add_named_param(mut params: Vec<QueryParam>, name: str, forced_nullable: bool, is_slice: bool) -> u64 {
+    let want: str = ascii_lower(name)
+    for i in 0u64..params.len() {
+        if params[i].explicit_name && ascii_lower(params[i].name) == want {
+            if forced_nullable {
+                params[i].forced_nullable = true
+                params[i].blood_type.nullable = true
+            }
+            if is_slice { params[i].is_slice = true }
+            return i
+        }
+    }
+    let idx: u64 = params.len()
+    params.push(QueryParam {
+        index: idx,
+        pos_num: 0u64,
+        name: to_snake_case(name),
+        explicit_name: true,
+        blood_type: BloodType { name: "str", nullable: forced_nullable },
+        type_inferred: false,
+        forced_nullable,
+        is_slice,
+    })
+    idx
+}
+
+priv fn find_or_add_pos_param(mut params: Vec<QueryParam>, pos_num: u64) -> u64 {
+    for i in 0u64..params.len() {
+        if params[i].pos_num == pos_num && !params[i].explicit_name {
+            return i
+        }
+    }
+    let idx: u64 = params.len()
+    params.push(QueryParam {
+        index: idx,
+        pos_num,
+        name: "",
+        explicit_name: false,
+        blood_type: BloodType { name: "str", nullable: false },
+        type_inferred: false,
+        forced_nullable: false,
+        is_slice: false,
+    })
+    idx
+}
+
+priv fn sort_positional_params(mut params: Vec<QueryParam>, mut occs: Vec<ParamOccurrence>) {
+    if params.len() <= 1u64 { return }
+    let all_pos: bool = for i in 0u64..params.len() {
+        if params[i].pos_num == 0u64 { break false }
+    } else { true }
+    if !all_pos { return }
+
+    // Simple insertion sort by `pos_num` while tracking old->new mapping.
+    let old_indices: Vec<u64> = []
+    for i in 0u64..params.len() { old_indices.push(i) }
+    for i in 1u64..params.len() {
+        let j: u64 = i
+        while j > 0u64 && params[j - 1u64].pos_num > params[j].pos_num {
+            let tmp_p: QueryParam = params[j - 1u64].clone()
+            params[j - 1u64] = params[j].clone()
+            params[j] = tmp_p
+            let tmp_i: u64 = old_indices[j - 1u64]
+            old_indices[j - 1u64] = old_indices[j]
+            old_indices[j] = tmp_i
+            j -= 1u64
+        }
+    }
+    let remap: Vec<u64> = Vec.with_capacity<u64>(params.len())
+    for _ in 0u64..params.len() { remap.push(0u64) }
+    for new_i in 0u64..old_indices.len() {
+        remap[old_indices[new_i]] = new_i
+        params[new_i].index = new_i
+    }
+    for i in 0u64..occs.len() {
+        occs[i].param_index = remap[occs[i].param_index]
+    }
+}
+
+priv fn build_sql_pieces(raw_sql: str, occs: Vec<ParamOccurrence>) -> Vec<SqlPiece> {
+    let pieces: Vec<SqlPiece> = []
+    let cursor: u64 = 0u64
+    for i in 0u64..occs.len() {
+        let occ: ParamOccurrence = occs[i]
+        if occ.start_byte > cursor {
+            pieces.push(.Lit { text: raw_sql[cursor..occ.start_byte].clone() })
+        }
+        if occ.is_slice {
+            pieces.push(.BindSlice { param_index: occ.param_index })
+        } else {
+            pieces.push(.BindParam { param_index: occ.param_index })
+        }
+        cursor = occ.end_byte
+    }
+    if cursor < raw_sql.len() {
+        pieces.push(.Lit { text: raw_sql[cursor..raw_sql.len()].clone() })
+    }
+    if pieces.len() == 0u64 {
+        pieces.push(.Lit { text: raw_sql.clone() })
+    }
+    pieces
+}
+
+/// Lookup a table in local CTEs first, then the schema catalog.
+priv fn lookup_table_or_cte(cat: Catalog, ctes: Vec<TableDef>, name: str) -> Option<TableDef> {
+    let want: str = ascii_lower(name)
+    for i in 0u64..ctes.len() {
+        if ascii_lower(ctes[i].name) == want {
+            return .Some(ctes[i].clone())
+        }
+    }
+    cat.find_table(name)
+}
+
+/// Parse CTE list `WITH [RECURSIVE] name [(cols)] AS (SELECT ...), ...` and return token index of main statement.
+priv fn parse_ctes(
+    pkg: SqlPackageConfig,
+    cat: Catalog,
+    tokens: Vec<Token>,
+    mut ctes: Vec<TableDef>,
+    mut diags: Vec<Diagnostic>,
+    raw: RawQuery,
+) -> u64 {
+    let pos: u64 = 1u64 // after WITH
+    if pos < tokens.len() && tokens[pos].is_kw("RECURSIVE") {
+        pos += 1u64
+    }
+    loop {
+        if pos >= tokens.len() || !tokens[pos].is_ident_like() { break }
+        let cte_name: str = tokens[pos].text.clone()
+        pos += 1u64
+        let explicit_cols: Vec<str> = []
+        if pos < tokens.len() && (tokens[pos].kind is .LParen) {
+            let (groups, next_p) = split_paren_items(tokens, pos)
+            for i in 0u64..groups.len() {
+                if groups[i].len() > 0u64 && groups[i][0u64].is_ident_like() {
+                    explicit_cols.push(groups[i][0u64].text.clone())
+                }
+            }
+            pos = next_p
+        }
+        if pos < tokens.len() && tokens[pos].is_kw("AS") {
+            pos += 1u64
+        }
+        // Optional PG `[NOT] MATERIALIZED`
+        if pos < tokens.len() && tokens[pos].is_kw("NOT") { pos += 1u64 }
+        if pos < tokens.len() && tokens[pos].is_kw("MATERIALIZED") { pos += 1u64 }
+
+        if pos < tokens.len() && (tokens[pos].kind is .LParen) {
+            let inner_start: u64 = pos + 1u64
+            let end_p: u64 = pos
+            skip_parens(tokens, mut end_p)
+            let inner_end: u64 = if end_p > 0u64 { end_p - 1u64 } else { end_p }
+            let inner_toks: Vec<Token> = tokens.slice(inner_start, inner_end)
+            inner_toks.push(Token { kind: .Eof, text: "", raw: "", start: 0u64, end: 0u64, line: raw.line })
+
+            let cte_scope: Vec<ScopeTable> = []
+            let cte_res_cols: Vec<ResultColumn> = []
+            let dummy_flags: QueryFlags = QueryFlags {}
+            if inner_toks.len() > 0u64 && inner_toks[0u64].is_kw("SELECT") {
+                analyze_select_stmt(pkg, cat, ctes, inner_toks, 0u64, raw, mut cte_scope, mut cte_res_cols, mut dummy_flags, mut diags)
+            }
+            let cte_col_defs: Vec<ColumnDef> = []
+            for i in 0u64..cte_res_cols.len() {
+                let cname: str = if i < explicit_cols.len() {
+                    explicit_cols[i].clone()
+                } else {
+                    cte_res_cols[i].sql_name.clone()
+                }
+                cte_col_defs.push(ColumnDef {
+                    name: cname,
+                    sql_type: blood_type_to_pseudo_sql(cte_res_cols[i].blood_type),
+                    nullable: cte_res_cols[i].blood_type.nullable,
+                })
+            }
+            ctes.push(TableDef { name: cte_name, is_view: true, columns: cte_col_defs, source_file: raw.file.clone() })
+            pos = end_p
+        } else {
+            break
+        }
+        if pos < tokens.len() && (tokens[pos].kind is .Comma) {
+            pos += 1u64
+            continue
+        }
+        break
+    }
+    pos
+}
+
+priv fn blood_type_to_pseudo_sql(bt: BloodType) -> str {
+    if bt.is_custom { return bt.name.clone() }
+    let n: str = bt.name
+    if n == "bool" { "BOOLEAN" }
+    else if n == "i16" { "SMALLINT" }
+    else if n == "i32" { "INTEGER" }
+    else if n == "i64" { "BIGINT" }
+    else if n == "u8" { "TINYINT UNSIGNED" }
+    else if n == "u16" { "SMALLINT UNSIGNED" }
+    else if n == "u32" { "INT UNSIGNED" }
+    else if n == "u64" { "BIGINT UNSIGNED" }
+    else if n == "f32" { "REAL" }
+    else if n == "f64" { "DOUBLE PRECISION" }
+    else if n == "Vec<u8>" { "BYTEA" }
+    else { "TEXT" }
+}
+
+priv fn is_clause_boundary(tok: Token) -> bool {
+    tok.is_kw("WHERE") || tok.is_kw("GROUP") || tok.is_kw("HAVING")
+        || tok.is_kw("ORDER") || tok.is_kw("LIMIT") || tok.is_kw("OFFSET")
+        || tok.is_kw("UNION") || tok.is_kw("INTERSECT") || tok.is_kw("EXCEPT")
+        || tok.is_kw("RETURNING") || tok.is_kw("FOR") || tok.is_kw("WINDOW")
+        || tok.is_kw("FETCH") || tok.is_kw("ON") || tok.is_kw("SET")
+        || (tok.kind is .Eof)
+}
+
+priv fn is_join_starter(tok: Token) -> bool {
+    tok.is_kw("JOIN") || tok.is_kw("INNER") || tok.is_kw("LEFT")
+        || tok.is_kw("RIGHT") || tok.is_kw("FULL") || tok.is_kw("CROSS")
+        || tok.is_kw("NATURAL")
+}
+
+/// Parse optional table alias after a table name.
+priv fn parse_optional_alias(tokens: Vec<Token>, mut pos: u64, default_name: str) -> str {
+    if pos >= tokens.len() { return default_name.clone() }
+    if tokens[pos].is_kw("AS") && pos + 1u64 < tokens.len() && tokens[pos + 1u64].is_ident_like() {
+        let alias: str = tokens[pos + 1u64].text.clone()
+        pos += 2u64
+        return alias
+    }
+    if tokens[pos].is_ident_like() && !is_clause_boundary(tokens[pos]) && !is_join_starter(tokens[pos])
+        && !tokens[pos].is_kw("VALUES") && !tokens[pos].is_kw("USING") && !tokens[pos].is_kw("OUTER") {
+        let alias: str = tokens[pos].text.clone()
+        pos += 1u64
+        return alias
+    }
+    default_name.clone()
+}
+
+/// Parse `FROM` and `JOIN` clauses starting right after `FROM` (or `USING`) to populate `scope`.
+priv fn parse_from_and_joins(
+    cat: Catalog,
+    ctes: Vec<TableDef>,
+    tokens: Vec<Token>,
+    start_pos: u64,
+    raw: RawQuery,
+    mut scope: Vec<ScopeTable>,
+    mut diags: Vec<Diagnostic>,
+) {
+    let pos: u64 = start_pos
+    let depth: u64 = 0u64
+    let expecting_table: bool = true
+    let join_kind: str = "INNER"
+
+    while pos < tokens.len() && !(tokens[pos].kind is .Eof) {
+        let tok: Token = tokens[pos]
+        if tok.kind is .LParen {
+            if expecting_table {
+                // Subquery in FROM/JOIN — skip its body and consume alias.
+                skip_parens(tokens, mut pos)
+                let _ = parse_optional_alias(tokens, mut pos, "")
+                expecting_table = false
+                continue
+            }
+            depth += 1u64
+            pos += 1u64
+            continue
+        }
+        if tok.kind is .RParen {
+            if depth > 0u64 { depth -= 1u64 } else { break }
+            pos += 1u64
+            continue
+        }
+        if depth > 0u64 {
+            pos += 1u64
+            continue
+        }
+        if is_clause_boundary(tok) && !tok.is_kw("ON") {
+            break
+        }
+        if tok.is_kw("ON") {
+            expecting_table = false
+            pos += 1u64
+            continue
+        }
+        if tok.kind is .Comma {
+            expecting_table = true
+            join_kind = "INNER"
+            pos += 1u64
+            continue
+        }
+        if tok.is_kw("LEFT") {
+            join_kind = "LEFT"
+            pos += 1u64
+            if pos < tokens.len() && tokens[pos].is_kw("OUTER") { pos += 1u64 }
+            continue
+        }
+        if tok.is_kw("RIGHT") {
+            join_kind = "RIGHT"
+            pos += 1u64
+            if pos < tokens.len() && tokens[pos].is_kw("OUTER") { pos += 1u64 }
+            continue
+        }
+        if tok.is_kw("FULL") {
+            join_kind = "FULL"
+            pos += 1u64
+            if pos < tokens.len() && tokens[pos].is_kw("OUTER") { pos += 1u64 }
+            continue
+        }
+        if tok.is_kw("INNER") || tok.is_kw("CROSS") || tok.is_kw("NATURAL") {
+            join_kind = "INNER"
+            pos += 1u64
+            continue
+        }
+        if tok.is_kw("JOIN") {
+            expecting_table = true
+            pos += 1u64
+            continue
+        }
+
+        if expecting_table {
+            let tok_line: u64 = tok.line
+            if parse_object_name(tokens, mut pos) is .Some(tname) {
+                let alias: str = parse_optional_alias(tokens, mut pos, tname)
+                let .Some(td) = lookup_table_or_cte(cat, ctes, tname) else {
+                    diags.push(Diagnostic {
+                        severity: .Error,
+                        code: "unresolved_table",
+                        file: raw.file.clone(),
+                        line: raw.line + tok_line - 1u64,
+                        query_name: raw.name.clone(),
+                        message: "table or view '${tname}' not found in schema",
+                    })
+                    expecting_table = false
+                    join_kind = "INNER"
+                    continue
+                }
+                if join_kind == "RIGHT" || join_kind == "FULL" {
+                    for s_i in 0u64..scope.len() {
+                        scope[s_i].join_nullable = true
+                    }
+                }
+                let right_nullable: bool = join_kind == "LEFT" || join_kind == "FULL"
+                scope.push(ScopeTable { alias, table: td, join_nullable: right_nullable })
+                expecting_table = false
+                join_kind = "INNER"
+                continue
+            }
+        }
+        pos += 1u64
+    }
+}
+
+priv fn analyze_select_stmt(
+    pkg: SqlPackageConfig,
+    cat: Catalog,
+    ctes: Vec<TableDef>,
+    tokens: Vec<Token>,
+    select_pos: u64,
+    raw: RawQuery,
+    mut scope: Vec<ScopeTable>,
+    mut columns: Vec<ResultColumn>,
+    mut flags: QueryFlags,
+    mut diags: Vec<Diagnostic>,
+) {
+    // Scan top-level clauses (`FROM`, `WHERE`, `ORDER BY`, `LIMIT`, `UNION`).
+    let depth: u64 = 0u64
+    let from_pos: Option<u64> = .None
+    let select_end: u64 = tokens.len() - 1u64
+
+    for i in (select_pos + 1u64)..tokens.len() {
+        if tokens[i].kind is .Eof { break }
+        if tokens[i].kind is .LParen { depth += 1u64 }
+        else if tokens[i].kind is .RParen { if depth > 0u64 { depth -= 1u64 } }
+        else if depth == 0u64 {
+            if tokens[i].is_kw("FROM") && from_pos is .None {
+                from_pos = .Some(i)
+                select_end = i
+            } else if tokens[i].is_kw("WHERE") {
+                flags.has_where = true
+            } else if tokens[i].is_kw("ORDER") && i + 1u64 < tokens.len() && tokens[i + 1u64].is_kw("BY") {
+                flags.has_order_by = true
+            } else if tokens[i].is_kw("LIMIT") {
+                flags.has_limit = true
+            } else if (tokens[i].is_kw("UNION") || tokens[i].is_kw("INTERSECT") || tokens[i].is_kw("EXCEPT")) && from_pos is .None {
+                select_end = i
+                break
+            }
+        }
+    }
+
+    if from_pos is .Some(fi) {
+        parse_from_and_joins(cat, ctes, tokens, fi + 1u64, raw, mut scope, mut diags)
+    }
+
+    let proj_start: u64 = select_pos + 1u64
+    if proj_start < select_end && (tokens[proj_start].is_kw("DISTINCT") || tokens[proj_start].is_kw("ALL")) {
+        proj_start += 1u64
+        if proj_start < select_end && tokens[proj_start].is_kw("ON") && proj_start + 1u64 < select_end && (tokens[proj_start + 1u64].kind is .LParen) {
+            proj_start += 1u64
+            skip_parens(tokens, mut proj_start)
+        }
+    }
+
+    resolve_projection(pkg, cat.enum_names(), tokens, proj_start, select_end, scope, raw, mut columns, mut flags, mut diags)
+}
+
+priv fn analyze_insert_stmt(
+    pkg: SqlPackageConfig,
+    cat: Catalog,
+    ctes: Vec<TableDef>,
+    tokens: Vec<Token>,
+    insert_pos: u64,
+    raw: RawQuery,
+    occs: Vec<ParamOccurrence>,
+    mut params: Vec<QueryParam>,
+    mut scope: Vec<ScopeTable>,
+    mut columns: Vec<ResultColumn>,
+    mut flags: QueryFlags,
+    mut diags: Vec<Diagnostic>,
+) {
+    let pos: u64 = insert_pos + 1u64
+    // Skip optional `OR REPLACE` / `IGNORE` / `INTO`
+    while pos < tokens.len() && !tokens[pos].is_kw("INTO") && !(tokens[pos].kind is .Eof) {
+        if tokens[pos].is_kw("VALUES") || tokens[pos].is_kw("SELECT") { break }
+        pos += 1u64
+    }
+    if pos < tokens.len() && tokens[pos].is_kw("INTO") { pos += 1u64 }
+
+    let target_table: Option<TableDef> = .None
+    if parse_object_name(tokens, mut pos) is .Some(tname) {
+        let alias: str = parse_optional_alias(tokens, mut pos, tname)
+        if lookup_table_or_cte(cat, ctes, tname) is .Some(td) {
+            scope.push(ScopeTable { alias, table: td.clone(), join_nullable: false })
+            target_table = .Some(td)
+        } else {
+            diags.push(Diagnostic {
+                severity: .Error,
+                code: "unresolved_table",
+                file: raw.file.clone(),
+                line: raw.line,
+                query_name: raw.name.clone(),
+                message: "table '${tname}' not found in schema",
+            })
+        }
+    }
+
+    // Optional column list `(col1, col2, ...)`
+    let insert_cols: Vec<str> = []
+    if pos < tokens.len() && (tokens[pos].kind is .LParen) {
+        let (groups, next_p) = split_paren_items(tokens, pos)
+        for i in 0u64..groups.len() {
+            if groups[i].len() > 0u64 && groups[i][0u64].is_ident_like() {
+                let cname: str = groups[i][0u64].text.clone()
+                if target_table is .Some(td) && td.find_column(cname) is .None {
+                    diags.push(Diagnostic {
+                        severity: .Error,
+                        code: "unresolved_column",
+                        file: raw.file.clone(),
+                        line: raw.line,
+                        query_name: raw.name.clone(),
+                        message: "column '${cname}' not found on table '${td.name}'",
+                    })
+                }
+                insert_cols.push(cname)
+            }
+        }
+        pos = next_p
+    } else if target_table is .Some(td) {
+        for i in 0u64..td.columns.len() {
+            insert_cols.push(td.columns[i].name.clone())
+        }
+    }
+
+    let enum_names: Vec<str> = cat.enum_names()
+
+    // Scan for VALUES (...), ON CONFLICT ... DO UPDATE SET ..., and RETURNING ...
+    let depth: u64 = 0u64
+    let i: u64 = pos
+    while i < tokens.len() && !(tokens[i].kind is .Eof) {
+        if tokens[i].kind is .LParen { depth += 1u64; i += 1u64; continue }
+        if tokens[i].kind is .RParen { if depth > 0u64 { depth -= 1u64 }; i += 1u64; continue }
+        if depth == 0u64 && tokens[i].is_kw("VALUES") {
+            let vpos: u64 = i + 1u64
+            while vpos < tokens.len() && (tokens[vpos].kind is .LParen) {
+                let (val_groups, next_vp) = split_paren_items(tokens, vpos)
+                if target_table is .Some(td) {
+                    for g in 0u64..val_groups.len() {
+                        if g < insert_cols.len() {
+                            if td.find_column(insert_cols[g]) is .Some(col_def) {
+                                bind_param_in_tokens(pkg, enum_names, val_groups[g], occs, td.name, col_def, mut params)
+                            }
+                        }
+                    }
+                }
+                vpos = next_vp
+                if vpos < tokens.len() && (tokens[vpos].kind is .Comma) {
+                    vpos += 1u64
+                } else {
+                    break
+                }
+            }
+            i = vpos
+            continue
+        }
+        if depth == 0u64 && tokens[i].is_kw("SET") {
+            // ON CONFLICT ... DO UPDATE SET col = $k
+            if target_table is .Some(td) {
+                infer_set_assignments(pkg, enum_names, tokens, i + 1u64, occs, td, raw, mut params, mut diags)
+            }
+        }
+        if depth == 0u64 && tokens[i].is_kw("RETURNING") {
+            flags.has_returning = true
+            resolve_projection(pkg, enum_names, tokens, i + 1u64, tokens.len() - 1u64, scope, raw, mut columns, mut flags, mut diags)
+            break
+        }
+        i += 1u64
+    }
+}
+
+priv fn analyze_update_stmt(
+    pkg: SqlPackageConfig,
+    cat: Catalog,
+    ctes: Vec<TableDef>,
+    tokens: Vec<Token>,
+    update_pos: u64,
+    raw: RawQuery,
+    occs: Vec<ParamOccurrence>,
+    mut params: Vec<QueryParam>,
+    mut scope: Vec<ScopeTable>,
+    mut columns: Vec<ResultColumn>,
+    mut flags: QueryFlags,
+    mut diags: Vec<Diagnostic>,
+) {
+    let pos: u64 = update_pos + 1u64
+    // Optional `OR ...` or `ONLY`
+    if pos < tokens.len() && tokens[pos].is_kw("ONLY") { pos += 1u64 }
+
+    let target_table: Option<TableDef> = .None
+    if parse_object_name(tokens, mut pos) is .Some(tname) {
+        let alias: str = parse_optional_alias(tokens, mut pos, tname)
+        if lookup_table_or_cte(cat, ctes, tname) is .Some(td) {
+            scope.push(ScopeTable { alias, table: td.clone(), join_nullable: false })
+            target_table = .Some(td)
+        } else {
+            diags.push(Diagnostic {
+                severity: .Error,
+                code: "unresolved_table",
+                file: raw.file.clone(),
+                line: raw.line,
+                query_name: raw.name.clone(),
+                message: "table '${tname}' not found in schema",
+            })
+        }
+    }
+
+    let enum_names: Vec<str> = cat.enum_names()
+    let depth: u64 = 0u64
+    for i in pos..tokens.len() {
+        if tokens[i].kind is .Eof { break }
+        if tokens[i].kind is .LParen { depth += 1u64; continue }
+        if tokens[i].kind is .RParen { if depth > 0u64 { depth -= 1u64 }; continue }
+        if depth > 0u64 { continue }
+        if tokens[i].is_kw("SET") {
+            if target_table is .Some(td) {
+                infer_set_assignments(pkg, enum_names, tokens, i + 1u64, occs, td, raw, mut params, mut diags)
+            }
+        } else if tokens[i].is_kw("FROM") {
+            parse_from_and_joins(cat, ctes, tokens, i + 1u64, raw, mut scope, mut diags)
+        } else if tokens[i].is_kw("WHERE") {
+            flags.has_where = true
+        } else if tokens[i].is_kw("RETURNING") {
+            flags.has_returning = true
+            resolve_projection(pkg, enum_names, tokens, i + 1u64, tokens.len() - 1u64, scope, raw, mut columns, mut flags, mut diags)
+            break
+        }
+    }
+}
+
+priv fn analyze_delete_stmt(
+    pkg: SqlPackageConfig,
+    cat: Catalog,
+    ctes: Vec<TableDef>,
+    tokens: Vec<Token>,
+    delete_pos: u64,
+    raw: RawQuery,
+    mut scope: Vec<ScopeTable>,
+    mut columns: Vec<ResultColumn>,
+    mut flags: QueryFlags,
+    mut diags: Vec<Diagnostic>,
+) {
+    let pos: u64 = delete_pos + 1u64
+    if pos < tokens.len() && tokens[pos].is_kw("FROM") { pos += 1u64 }
+    if pos < tokens.len() && tokens[pos].is_kw("ONLY") { pos += 1u64 }
+
+    if parse_object_name(tokens, mut pos) is .Some(tname) {
+        let alias: str = parse_optional_alias(tokens, mut pos, tname)
+        if lookup_table_or_cte(cat, ctes, tname) is .Some(td) {
+            scope.push(ScopeTable { alias, table: td, join_nullable: false })
+        } else {
+            diags.push(Diagnostic {
+                severity: .Error,
+                code: "unresolved_table",
+                file: raw.file.clone(),
+                line: raw.line,
+                query_name: raw.name.clone(),
+                message: "table '${tname}' not found in schema",
+            })
+        }
+    }
+
+    let enum_names: Vec<str> = cat.enum_names()
+    let depth: u64 = 0u64
+    for i in pos..tokens.len() {
+        if tokens[i].kind is .Eof { break }
+        if tokens[i].kind is .LParen { depth += 1u64; continue }
+        if tokens[i].kind is .RParen { if depth > 0u64 { depth -= 1u64 }; continue }
+        if depth > 0u64 { continue }
+        if tokens[i].is_kw("USING") {
+            parse_from_and_joins(cat, ctes, tokens, i + 1u64, raw, mut scope, mut diags)
+        } else if tokens[i].is_kw("WHERE") {
+            flags.has_where = true
+        } else if tokens[i].is_kw("RETURNING") {
+            flags.has_returning = true
+            resolve_projection(pkg, enum_names, tokens, i + 1u64, tokens.len() - 1u64, scope, raw, mut columns, mut flags, mut diags)
+            break
+        }
+    }
+}
+
+/// Infer parameters in `SET col1 = $1, col2 = $2 ...` assignments.
+priv fn infer_set_assignments(
+    pkg: SqlPackageConfig,
+    enum_names: Vec<str>,
+    tokens: Vec<Token>,
+    start_pos: u64,
+    occs: Vec<ParamOccurrence>,
+    target: TableDef,
+    raw: RawQuery,
+    mut params: Vec<QueryParam>,
+    mut diags: Vec<Diagnostic>,
+) {
+    let pos: u64 = start_pos
+    let depth: u64 = 0u64
+    while pos < tokens.len() && !(tokens[pos].kind is .Eof) {
+        if depth == 0u64 && (tokens[pos].is_kw("WHERE") || tokens[pos].is_kw("FROM") || tokens[pos].is_kw("RETURNING")) {
+            break
+        }
+        if depth == 0u64 && tokens[pos].is_ident_like() && pos + 1u64 < tokens.len() && (tokens[pos + 1u64].kind is .Eq) {
+            let cname: str = tokens[pos].text.clone()
+            let rhs_start: u64 = pos + 2u64
+            let rhs_end: u64 = rhs_start
+            let d: u64 = 0u64
+            while rhs_end < tokens.len() && !(tokens[rhs_end].kind is .Eof) {
+                if tokens[rhs_end].kind is .LParen { d += 1u64 }
+                else if tokens[rhs_end].kind is .RParen { if d > 0u64 { d -= 1u64 } }
+                else if d == 0u64 && ((tokens[rhs_end].kind is .Comma) || tokens[rhs_end].is_kw("WHERE") || tokens[rhs_end].is_kw("FROM") || tokens[rhs_end].is_kw("RETURNING")) {
+                    break
+                }
+                rhs_end += 1u64
+            }
+            if target.find_column(cname) is .Some(col_def) {
+                let rhs_toks: Vec<Token> = tokens.slice(rhs_start, rhs_end)
+                bind_param_in_tokens(pkg, enum_names, rhs_toks, occs, target.name, col_def, mut params)
+            } else {
+                diags.push(Diagnostic {
+                    severity: .Error,
+                    code: "unresolved_column",
+                    file: raw.file.clone(),
+                    line: raw.line,
+                    query_name: raw.name.clone(),
+                    message: "column '${cname}' not found on table '${target.name}'",
+                })
+            }
+            pos = if rhs_end < tokens.len() && (tokens[rhs_end].kind is .Comma) { rhs_end + 1u64 } else { rhs_end }
+            continue
+        }
+        if tokens[pos].kind is .LParen { depth += 1u64 }
+        else if tokens[pos].kind is .RParen { if depth > 0u64 { depth -= 1u64 } }
+        pos += 1u64
+    }
+}
+
+/// If `expr_toks` contains a single direct parameter occurrence, bind its name & type to `col_def`.
+priv fn bind_param_in_tokens(
+    pkg: SqlPackageConfig,
+    enum_names: Vec<str>,
+    expr_toks: Vec<Token>,
+    occs: Vec<ParamOccurrence>,
+    table_name: str,
+    col_def: ColumnDef,
+    mut params: Vec<QueryParam>,
+) {
+    if expr_toks.len() == 0u64 { return }
+    let start_b: u64 = expr_toks[0u64].start
+    let end_b: u64 = expr_toks[expr_toks.len() - 1u64].end
+    for i in 0u64..occs.len() {
+        let occ: ParamOccurrence = occs[i]
+        if occ.start_byte >= start_b && occ.end_byte <= end_b {
+            let bt: BloodType = map_sql_type(pkg.engine, col_def.sql_type, col_def.nullable, enum_names, pkg.overrides, table_name, col_def.name)
+            apply_param_hint(mut params, occ.param_index, col_def.name, bt)
+        }
+    }
+}
+
+priv fn apply_param_hint(mut params: Vec<QueryParam>, pidx: u64, name_hint: str, bt: BloodType) {
+    if pidx >= params.len() { return }
+    if !params[pidx].explicit_name && params[pidx].name.len() == 0u64 && name_hint.len() > 0u64 {
+        params[pidx].name = to_snake_case(name_hint)
+    }
+    if !params[pidx].type_inferred {
+        let eff_null: bool = if params[pidx].forced_nullable { true }
+            else if params[pidx].is_slice { false }
+            else { bt.nullable }
+        params[pidx].blood_type = BloodType { name: bt.name.clone(), nullable: eff_null, is_custom: bt.is_custom }
+        params[pidx].type_inferred = true
+    }
+}
+
+/// Resolve a `SELECT` or `RETURNING` projection list into typed `ResultColumn`s.
+priv fn resolve_projection(
+    pkg: SqlPackageConfig,
+    enum_names: Vec<str>,
+    tokens: Vec<Token>,
+    start: u64,
+    end: u64,
+    scope: Vec<ScopeTable>,
+    raw: RawQuery,
+    mut columns: Vec<ResultColumn>,
+    mut flags: QueryFlags,
+    mut diags: Vec<Diagnostic>,
+) {
+    if start >= end { return }
+    let end_clean: u64 = end
+    while end_clean > start && (tokens[end_clean - 1u64].kind is .Semicolon) {
+        end_clean -= 1u64
+    }
+    // Split projection items by top-level comma.
+    let items: Vec<Vec<Token>> = []
+    let cur: Vec<Token> = []
+    let depth: u64 = 0u64
+    for i in start..end_clean {
+        let tok: Token = tokens[i]
+        if tok.kind is .LParen { depth += 1u64; cur.push(tok.clone()) }
+        else if tok.kind is .RParen { if depth > 0u64 { depth -= 1u64 }; cur.push(tok.clone()) }
+        else if (tok.kind is .Comma) && depth == 0u64 {
+            if cur.len() > 0u64 { items.push(cur); cur = [] }
+        } else {
+            cur.push(tok.clone())
+        }
+    }
+    if cur.len() > 0u64 { items.push(cur) }
+
+    for i in 0u64..items.len() {
+        let item: Vec<Token> = items[i]
+        if item.len() == 0u64 { continue }
+
+        // Bare `*` expansion
+        if item.len() == 1u64 && (item[0u64].kind is .Star) {
+            flags.used_select_star = true
+            for s in 0u64..scope.len() {
+                let st: ScopeTable = scope[s]
+                for c in 0u64..st.table.columns.len() {
+                    let cd: ColumnDef = st.table.columns[c]
+                    let eff_null: bool = cd.nullable || st.join_nullable
+                    let bt: BloodType = map_sql_type(pkg.engine, cd.sql_type, eff_null, enum_names, pkg.overrides, st.table.name, cd.name)
+                    columns.push(ResultColumn {
+                        sql_name: cd.name.clone(),
+                        field_name: escape_blood_ident(cd.name),
+                        blood_type: bt,
+                    })
+                }
+            }
+            continue
+        }
+
+        // Qualified `alias.*` expansion
+        if item.len() == 3u64 && item[0u64].is_ident_like() && (item[1u64].kind is .Dot) && (item[2u64].kind is .Star) {
+            flags.used_select_star = true
+            let qual: str = ascii_lower(item[0u64].text)
+            let matched: bool = false
+            for s in 0u64..scope.len() {
+                let st: ScopeTable = scope[s]
+                if ascii_lower(st.alias) == qual || ascii_lower(st.table.name) == qual {
+                    matched = true
+                    for c in 0u64..st.table.columns.len() {
+                        let cd: ColumnDef = st.table.columns[c]
+                        let eff_null: bool = cd.nullable || st.join_nullable
+                        let bt: BloodType = map_sql_type(pkg.engine, cd.sql_type, eff_null, enum_names, pkg.overrides, st.table.name, cd.name)
+                        columns.push(ResultColumn {
+                            sql_name: cd.name.clone(),
+                            field_name: escape_blood_ident(cd.name),
+                            blood_type: bt,
+                        })
+                    }
+                    break
+                }
+            }
+            if !matched {
+                diags.push(Diagnostic {
+                    severity: .Error,
+                    code: "unresolved_table",
+                    file: raw.file.clone(),
+                    line: raw.line,
+                    query_name: raw.name.clone(),
+                    message: "table or alias '${item[0u64].text}' not found in FROM/JOIN scope",
+                })
+            }
+            continue
+        }
+
+        // Extract optional `AS alias` or trailing implicit alias.
+        let alias_opt: Option<str> = .None
+        let expr_len: u64 = item.len()
+        if expr_len >= 3u64 && item[expr_len - 2u64].is_kw("AS") && item[expr_len - 1u64].is_ident_like() {
+            alias_opt = .Some(item[expr_len - 1u64].text.clone())
+            expr_len -= 2u64
+        } else if expr_len >= 2u64 && item[expr_len - 1u64].is_ident_like()
+            && !item[expr_len - 1u64].is_kw("END") && !item[expr_len - 1u64].is_kw("NULL")
+            && !item[expr_len - 1u64].is_kw("TRUE") && !item[expr_len - 1u64].is_kw("FALSE")
+            && !(item[expr_len - 2u64].kind is .Dot) && !(item[expr_len - 2u64].kind is .DoubleColon)
+            && !(item[expr_len - 2u64].kind is .Plus) && !(item[expr_len - 2u64].kind is .Minus)
+            && !(item[expr_len - 2u64].kind is .Star) && !(item[expr_len - 2u64].kind is .Slash)
+            && !(item[expr_len - 2u64].kind is .Concat) && !item[expr_len - 2u64].is_kw("AND")
+            && !item[expr_len - 2u64].is_kw("OR") && !item[expr_len - 2u64].is_kw("NOT") {
+            alias_opt = .Some(item[expr_len - 1u64].text.clone())
+            expr_len -= 1u64
+        }
+
+        let expr_toks: Vec<Token> = item.slice(0u64, expr_len)
+        let (inferred_name, bt) = infer_expr_type(pkg, enum_names, expr_toks, scope, raw, i + 1u64, mut diags)
+        let sql_name: str = alias_opt ?? inferred_name
+        columns.push(ResultColumn {
+            sql_name: sql_name.clone(),
+            field_name: escape_blood_ident(sql_name),
+            blood_type: bt,
+        })
+    }
+}
+
+/// Resolve a column reference (`col` or `alias.col`) against `scope`.
+priv fn resolve_scope_column(
+    pkg: SqlPackageConfig,
+    enum_names: Vec<str>,
+    qual: Option<str>,
+    col_name: str,
+    scope: Vec<ScopeTable>,
+) -> Option<(str, ColumnDef, BloodType)> {
+    if qual is .Some(q) {
+        let ql: str = ascii_lower(q)
+        for s in 0u64..scope.len() {
+            let st: ScopeTable = scope[s]
+            if ascii_lower(st.alias) == ql || ascii_lower(st.table.name) == ql {
+                if st.table.find_column(col_name) is .Some(cd) {
+                    let eff_null: bool = cd.nullable || st.join_nullable
+                    let bt: BloodType = map_sql_type(pkg.engine, cd.sql_type, eff_null, enum_names, pkg.overrides, st.table.name, cd.name)
+                    return .Some((st.table.name.clone(), cd, bt))
+                }
+            }
+        }
+        return .None
+    }
+    for s in 0u64..scope.len() {
+        let st: ScopeTable = scope[s]
+        if st.table.find_column(col_name) is .Some(cd) {
+            let eff_null: bool = cd.nullable || st.join_nullable
+            let bt: BloodType = map_sql_type(pkg.engine, cd.sql_type, eff_null, enum_names, pkg.overrides, st.table.name, cd.name)
+            return .Some((st.table.name.clone(), cd, bt))
+        }
+    }
+    .None
+}
+
+/// Infer default column name and `BloodType` for a SQL projection expression.
+priv fn infer_expr_type(
+    pkg: SqlPackageConfig,
+    enum_names: Vec<str>,
+    expr: Vec<Token>,
+    scope: Vec<ScopeTable>,
+    raw: RawQuery,
+    col_pos: u64,
+    mut diags: Vec<Diagnostic>,
+) -> (str, BloodType) {
+    if expr.len() == 0u64 {
+        return ("col_${col_pos}", BloodType { name: "str", nullable: true })
+    }
+
+    // Strip enclosing redundant parentheses `(expr)`
+    if expr.len() >= 2u64 && (expr[0u64].kind is .LParen) && (expr[expr.len() - 1u64].kind is .RParen) {
+        let end_p: u64 = 0u64
+        skip_parens(expr, mut end_p)
+        if end_p == expr.len() {
+            return infer_expr_type(pkg, enum_names, expr.slice(1u64, expr.len() - 1u64), scope, raw, col_pos, mut diags)
+        }
+    }
+
+    // Check top-level PostgreSQL `expr::type` cast (rightmost `::` at depth 0).
+    let cast_idx: Option<u64> = .None
+    let depth: u64 = 0u64
+    for i in 0u64..expr.len() {
+        if expr[i].kind is .LParen { depth += 1u64 }
+        else if expr[i].kind is .RParen { if depth > 0u64 { depth -= 1u64 } }
+        else if depth == 0u64 && (expr[i].kind is .DoubleColon) {
+            cast_idx = .Some(i)
+        }
+    }
+    if cast_idx is .Some(ci) && ci + 1u64 < expr.len() {
+        let lhs: Vec<Token> = expr.slice(0u64, ci)
+        let (lhs_name, lhs_bt) = infer_expr_type(pkg, enum_names, lhs, scope, raw, col_pos, mut diags)
+        let tp: u64 = ci + 1u64
+        let sql_t: str = parse_sql_type_tokens(expr, mut tp)
+        let bt: BloodType = map_sql_type(pkg.engine, sql_t, lhs_bt.nullable, enum_names, pkg.overrides, "", "")
+        return (lhs_name, bt)
+    }
+
+    // Simple column reference: `col`
+    if expr.len() == 1u64 {
+        let t: Token = expr[0u64]
+        if t.kind is .NumberLit {
+            let bt: BloodType = if t.text.contains(".") {
+                BloodType { name: "f64", nullable: false }
+            } else {
+                BloodType { name: "i64", nullable: false }
+            }
+            return ("col_${col_pos}", bt)
+        }
+        if t.kind is .StringLit {
+            return ("col_${col_pos}", BloodType { name: "str", nullable: false })
+        }
+        if t.is_kw("TRUE") || t.is_kw("FALSE") {
+            return ("col_${col_pos}", BloodType { name: "bool", nullable: false })
+        }
+        if t.is_kw("NULL") {
+            return ("col_${col_pos}", BloodType { name: "str", nullable: true })
+        }
+        if t.is_ident_like() {
+            if resolve_scope_column(pkg, enum_names, .None, t.text, scope) is .Some((_, cd, bt)) {
+                return (cd.name, bt)
+            }
+            if scope.len() > 0u64 {
+                diags.push(Diagnostic {
+                    severity: .Error,
+                    code: "unresolved_column",
+                    file: raw.file.clone(),
+                    line: raw.line,
+                    query_name: raw.name.clone(),
+                    message: "column '${t.text}' not found in FROM/JOIN tables",
+                })
+            }
+            return (t.text.clone(), BloodType { name: "str", nullable: true })
+        }
+    }
+
+    // Qualified column reference: `alias.col`
+    if expr.len() == 3u64 && expr[0u64].is_ident_like() && (expr[1u64].kind is .Dot) && expr[2u64].is_ident_like() {
+        if resolve_scope_column(pkg, enum_names, .Some(expr[0u64].text.clone()), expr[2u64].text, scope) is .Some((_, cd, bt)) {
+            return (cd.name, bt)
+        }
+        diags.push(Diagnostic {
+            severity: .Error,
+            code: "unresolved_column",
+            file: raw.file.clone(),
+            line: raw.line,
+            query_name: raw.name.clone(),
+            message: "column '${expr[0u64].text}.${expr[2u64].text}' not found in schema",
+        })
+        return (expr[2u64].text.clone(), BloodType { name: "str", nullable: true })
+    }
+
+    // `CAST(expr AS sql_type)`
+    if expr.len() >= 5u64 && expr[0u64].is_kw("CAST") && (expr[1u64].kind is .LParen) {
+        let d: u64 = 0u64
+        let as_pos: Option<u64> = .None
+        for i in 2u64..expr.len() {
+            if expr[i].kind is .LParen { d += 1u64 }
+            else if expr[i].kind is .RParen { if d == 0u64 { break } else { d -= 1u64 } }
+            else if d == 0u64 && expr[i].is_kw("AS") { as_pos = .Some(i); break }
+        }
+        if as_pos is .Some(ai) && ai + 1u64 < expr.len() {
+            let inner: Vec<Token> = expr.slice(2u64, ai)
+            let (inner_name, inner_bt) = infer_expr_type(pkg, enum_names, inner, scope, raw, col_pos, mut diags)
+            let tp: u64 = ai + 1u64
+            let sql_t: str = parse_sql_type_tokens(expr, mut tp)
+            let bt: BloodType = map_sql_type(pkg.engine, sql_t, inner_bt.nullable, enum_names, pkg.overrides, "", "")
+            return (inner_name, bt)
+        }
+    }
+
+    // `EXISTS(...)` -> non-null `bool`
+    if expr.len() >= 2u64 && expr[0u64].is_kw("EXISTS") && (expr[1u64].kind is .LParen) {
+        return ("exists", BloodType { name: "bool", nullable: false })
+    }
+
+    // `CASE ... WHEN ... THEN expr ... [ELSE expr] END`
+    if expr[0u64].is_kw("CASE") {
+        let has_else: bool = false
+        let inferred: Option<BloodType> = .None
+        let any_nullable: bool = false
+        let d: u64 = 0u64
+        let i: u64 = 1u64
+        while i < expr.len() {
+            if expr[i].kind is .LParen { d += 1u64 }
+            else if expr[i].kind is .RParen { if d > 0u64 { d -= 1u64 } }
+            else if d == 0u64 && (expr[i].is_kw("THEN") || expr[i].is_kw("ELSE")) {
+                if expr[i].is_kw("ELSE") { has_else = true }
+                let b_start: u64 = i + 1u64
+                let b_end: u64 = b_start
+                let bd: u64 = 0u64
+                while b_end < expr.len() {
+                    if expr[b_end].kind is .LParen { bd += 1u64 }
+                    else if expr[b_end].kind is .RParen { if bd > 0u64 { bd -= 1u64 } }
+                    else if bd == 0u64 && (expr[b_end].is_kw("WHEN") || expr[b_end].is_kw("ELSE") || expr[b_end].is_kw("END")) {
+                        break
+                    }
+                    b_end += 1u64
+                }
+                let branch: Vec<Token> = expr.slice(b_start, b_end)
+                if branch.len() == 1u64 && branch[0u64].is_kw("NULL") {
+                    any_nullable = true
+                } else {
+                    let (_, bbt) = infer_expr_type(pkg, enum_names, branch, scope, raw, col_pos, mut diags)
+                    if bbt.nullable { any_nullable = true }
+                    if inferred is .None { inferred = .Some(bbt) }
+                }
+                i = b_end
+                continue
+            }
+            i += 1u64
+        }
+        let base_bt: BloodType = inferred ?? BloodType { name: "str", nullable: true }
+        return ("case", BloodType { name: base_bt.name, nullable: !has_else || any_nullable, is_custom: base_bt.is_custom })
+    }
+
+    // Function call: `FUNC(arg1, arg2, ...)`
+    if expr.len() >= 3u64 && expr[0u64].is_ident_like() && (expr[1u64].kind is .LParen) {
+        let fname: str = ascii_upper(expr[0u64].text)
+        let (args, _) = split_paren_items(expr, 1u64)
+        if fname == "COUNT" {
+            return ("count", BloodType { name: "i64", nullable: false })
+        }
+        if fname == "COALESCE" || fname == "IFNULL" || fname == "NVL" {
+            let first_bt: Option<BloodType> = .None
+            let any_non_null: bool = false
+            for a in 0u64..args.len() {
+                let (_, abt) = infer_expr_type(pkg, enum_names, args[a], scope, raw, col_pos, mut diags)
+                if first_bt is .None && !(args[a].len() == 1u64 && args[a][0u64].is_kw("NULL")) {
+                    first_bt = .Some(abt.clone())
+                }
+                if !abt.nullable { any_non_null = true }
+            }
+            let chosen: BloodType = first_bt ?? BloodType { name: "str", nullable: true }
+            return ("coalesce", BloodType { name: chosen.name, nullable: !any_non_null, is_custom: chosen.is_custom })
+        }
+        if fname == "NULLIF" && args.len() >= 1u64 {
+            let (_, abt) = infer_expr_type(pkg, enum_names, args[0u64], scope, raw, col_pos, mut diags)
+            return ("nullif", BloodType { name: abt.name, nullable: true, is_custom: abt.is_custom })
+        }
+        if fname == "SUM" {
+            if args.len() >= 1u64 {
+                let (_, abt) = infer_expr_type(pkg, enum_names, args[0u64], scope, raw, col_pos, mut diags)
+                let sum_ty: str = if abt.name == "f32" || abt.name == "f64" { "f64" } else { "i64" }
+                return ("sum", BloodType { name: sum_ty, nullable: true })
+            }
+            return ("sum", BloodType { name: "i64", nullable: true })
+        }
+        if fname == "AVG" {
+            return ("avg", BloodType { name: "f64", nullable: true })
+        }
+        if (fname == "MIN" || fname == "MAX") && args.len() >= 1u64 {
+            let (_, abt) = infer_expr_type(pkg, enum_names, args[0u64], scope, raw, col_pos, mut diags)
+            return (ascii_lower(fname), BloodType { name: abt.name, nullable: true, is_custom: abt.is_custom })
+        }
+        if fname == "LOWER" || fname == "UPPER" || fname == "TRIM" || fname == "LTRIM" || fname == "RTRIM"
+            || fname == "SUBSTR" || fname == "SUBSTRING" || fname == "CONCAT" || fname == "CONCAT_WS"
+            || fname == "REPLACE" || fname == "GROUP_CONCAT" || fname == "STRING_AGG" || fname == "HEX" {
+            let arg_null: bool = if args.len() >= 1u64 {
+                let (_, abt) = infer_expr_type(pkg, enum_names, args[0u64], scope, raw, col_pos, mut diags)
+                abt.nullable
+            } else {
+                false
+            }
+            let eff_null: bool = arg_null || fname == "GROUP_CONCAT" || fname == "STRING_AGG"
+            return (ascii_lower(fname), BloodType { name: "str", nullable: eff_null })
+        }
+        if fname == "LENGTH" || fname == "CHAR_LENGTH" || fname == "OCTET_LENGTH" || fname == "STRPOS" || fname == "INSTR" {
+            let arg_null: bool = if args.len() >= 1u64 {
+                let (_, abt) = infer_expr_type(pkg, enum_names, args[0u64], scope, raw, col_pos, mut diags)
+                abt.nullable
+            } else {
+                false
+            }
+            return (ascii_lower(fname), BloodType { name: "i64", nullable: arg_null })
+        }
+        if fname == "NOW" || fname == "CURRENT_TIMESTAMP" || fname == "DATETIME" || fname == "DATE" || fname == "STRFTIME" {
+            return (ascii_lower(fname), BloodType { name: "str", nullable: false })
+        }
+        return (ascii_lower(fname), BloodType { name: "str", nullable: true })
+    }
+
+    // String concatenation `a || b`
+    for i in 0u64..expr.len() {
+        if expr[i].kind is .Concat {
+            return ("col_${col_pos}", BloodType { name: "str", nullable: false })
+        }
+    }
+
+    ("col_${col_pos}", BloodType { name: "str", nullable: true })
+}
+
+/// Infer parameter names and types from casts, LIMIT/OFFSET, comparisons, IN, BETWEEN, and ANY.
+priv fn infer_params_from_expressions(
+    pkg: SqlPackageConfig,
+    enum_names: Vec<str>,
+    tokens: Vec<Token>,
+    occs: Vec<ParamOccurrence>,
+    scope: Vec<ScopeTable>,
+    mut params: Vec<QueryParam>,
+) {
+    for oi in 0u64..occs.len() {
+        let occ: ParamOccurrence = occs[oi]
+        let st: u64 = occ.start_tok
+        let et: u64 = occ.end_tok
+
+        // 1. Explicit PostgreSQL cast: `<param>::<type>`
+        if et + 1u64 < tokens.len() && (tokens[et].kind is .DoubleColon) {
+            let tp: u64 = et + 1u64
+            let sql_t: str = parse_sql_type_tokens(tokens, mut tp)
+            let bt: BloodType = map_sql_type(pkg.engine, sql_t, params[occ.param_index].forced_nullable, enum_names, pkg.overrides, "", "")
+            params[occ.param_index].blood_type = bt
+            params[occ.param_index].type_inferred = true
+        }
+
+        // 2. `CAST(<param> AS <type>)`
+        if st >= 2u64 && tokens[st - 2u64].is_kw("CAST") && (tokens[st - 1u64].kind is .LParen)
+            && et + 1u64 < tokens.len() && tokens[et].is_kw("AS") {
+            let tp: u64 = et + 1u64
+            let sql_t: str = parse_sql_type_tokens(tokens, mut tp)
+            let bt: BloodType = map_sql_type(pkg.engine, sql_t, params[occ.param_index].forced_nullable, enum_names, pkg.overrides, "", "")
+            params[occ.param_index].blood_type = bt
+            params[occ.param_index].type_inferred = true
+        }
+
+        // 3. `LIMIT <param>` / `OFFSET <param>`
+        if st >= 1u64 && tokens[st - 1u64].is_kw("LIMIT") {
+            apply_param_hint(mut params, occ.param_index, "limit", BloodType { name: "i64", nullable: false })
+            continue
+        }
+        if st >= 1u64 && tokens[st - 1u64].is_kw("OFFSET") {
+            apply_param_hint(mut params, occ.param_index, "offset", BloodType { name: "i64", nullable: false })
+            continue
+        }
+
+        // 4. `<col> <op> <param>` (e.g. `u.email = $1`, `age >= $2`, `name LIKE $3`, `id IN (sqlc.slice('ids'))`)
+        if st >= 2u64 {
+            let op_idx: u64 = st - 1u64
+            // Skip `(` in `col IN ($1)` or `ANY($1)`
+            if (tokens[op_idx].kind is .LParen) && op_idx >= 1u64 {
+                op_idx -= 1u64
+            }
+            if tokens[op_idx].is_kw("ANY") && op_idx >= 1u64 && (tokens[op_idx - 1u64].kind is .Eq) {
+                op_idx -= 1u64
+            }
+            if is_comparison_or_in_op(tokens[op_idx]) {
+                let col_end: u64 = op_idx
+                // Handle `NOT IN`, `NOT LIKE`, `NOT ILIKE`
+                if col_end >= 1u64 && tokens[col_end - 1u64].is_kw("NOT") {
+                    col_end -= 1u64
+                }
+                if extract_col_before(pkg, enum_names, tokens, col_end, scope) is .Some((cname, bt)) {
+                    let eff_bt: BloodType = BloodType { name: bt.name, nullable: false, is_custom: bt.is_custom }
+                    apply_param_hint(mut params, occ.param_index, cname, eff_bt)
+                    continue
+                }
+            }
+            // `<col> BETWEEN $1 AND $2`
+            if tokens[op_idx].is_kw("BETWEEN") {
+                if extract_col_before(pkg, enum_names, tokens, op_idx, scope) is .Some((cname, bt)) {
+                    let eff_bt: BloodType = BloodType { name: bt.name, nullable: false, is_custom: bt.is_custom }
+                    apply_param_hint(mut params, occ.param_index, "min_${cname}", eff_bt)
+                    continue
+                }
+            }
+            if tokens[op_idx].is_kw("AND") && op_idx >= 2u64 {
+                // Scan backwards 2..4 tokens for `BETWEEN`
+                let scan: u64 = if op_idx >= 3u64 { op_idx - 3u64 } else { 0u64 }
+                for k in scan..op_idx {
+                    if tokens[k].is_kw("BETWEEN") {
+                        if extract_col_before(pkg, enum_names, tokens, k, scope) is .Some((cname, bt)) {
+                            let eff_bt: BloodType = BloodType { name: bt.name, nullable: false, is_custom: bt.is_custom }
+                            apply_param_hint(mut params, occ.param_index, "max_${cname}", eff_bt)
+                        }
+                        break
+                    }
+                }
+            }
+        }
+
+        // 5. Reversed `<param> <op> <col>` (e.g. `$1 = u.id`)
+        if et + 1u64 < tokens.len() && is_comparison_or_in_op(tokens[et]) {
+            if extract_col_after(pkg, enum_names, tokens, et + 1u64, scope) is .Some((cname, bt)) {
+                let eff_bt: BloodType = BloodType { name: bt.name, nullable: false, is_custom: bt.is_custom }
+                apply_param_hint(mut params, occ.param_index, cname, eff_bt)
+            }
+        }
+    }
+}
+
+priv fn is_comparison_or_in_op(tok: Token) -> bool {
+    (tok.kind is .Eq) || (tok.kind is .NotEq) || (tok.kind is .Lt)
+        || (tok.kind is .Le) || (tok.kind is .Gt) || (tok.kind is .Ge)
+        || tok.is_kw("LIKE") || tok.is_kw("ILIKE") || tok.is_kw("IN")
+        || tok.is_kw("FROM") // `IS DISTINCT FROM $1`
+}
+
+priv fn extract_col_before(
+    pkg: SqlPackageConfig,
+    enum_names: Vec<str>,
+    tokens: Vec<Token>,
+    end_idx: u64,
+    scope: Vec<ScopeTable>,
+) -> Option<(str, BloodType)> {
+    if end_idx == 0u64 { return .None }
+    let idx: u64 = end_idx - 1u64
+    // Handle `IS DISTINCT FROM` -> skip `DISTINCT` and `IS`
+    if idx >= 1u64 && tokens[idx].is_kw("DISTINCT") {
+        idx -= 1u64
+        if idx >= 1u64 && tokens[idx].is_kw("NOT") { idx -= 1u64 }
+        if idx >= 1u64 && tokens[idx].is_kw("IS") { idx -= 1u64 }
+    }
+    if !tokens[idx].is_ident_like() { return .None }
+    let cname: str = tokens[idx].text.clone()
+    if idx >= 2u64 && (tokens[idx - 1u64].kind is .Dot) && tokens[idx - 2u64].is_ident_like() {
+        let qual: str = tokens[idx - 2u64].text.clone()
+        if resolve_scope_column(pkg, enum_names, .Some(qual), cname, scope) is .Some((_, cd, bt)) {
+            return .Some((cd.name, bt))
+        }
+    } else {
+        if resolve_scope_column(pkg, enum_names, .None, cname, scope) is .Some((_, cd, bt)) {
+            return .Some((cd.name, bt))
+        }
+    }
+    .None
+}
+
+priv fn extract_col_after(
+    pkg: SqlPackageConfig,
+    enum_names: Vec<str>,
+    tokens: Vec<Token>,
+    start_idx: u64,
+    scope: Vec<ScopeTable>,
+) -> Option<(str, BloodType)> {
+    if start_idx >= tokens.len() || !tokens[start_idx].is_ident_like() { return .None }
+    if start_idx + 2u64 < tokens.len() && (tokens[start_idx + 1u64].kind is .Dot) && tokens[start_idx + 2u64].is_ident_like() {
+        if resolve_scope_column(pkg, enum_names, .Some(tokens[start_idx].text.clone()), tokens[start_idx + 2u64].text, scope) is .Some((_, cd, bt)) {
+            return .Some((cd.name, bt))
+        }
+    } else {
+        if resolve_scope_column(pkg, enum_names, .None, tokens[start_idx].text, scope) is .Some((_, cd, bt)) {
+            return .Some((cd.name, bt))
+        }
+    }
+    .None
+}
+
+priv fn finalize_param_names(mut params: Vec<QueryParam>) {
+    let counts: Map<str, u64> = Map.new<str, u64>()
+    for i in 0u64..params.len() {
+        let base: str = if params[i].name.len() > 0u64 {
+            params[i].name.clone()
+        } else {
+            "arg_${i + 1u64}"
+        }
+        let prev: u64 = counts.lookup(base) ?? 0u64
+        counts.insert(base.clone(), prev + 1u64)
+        let final_raw: str = if prev == 0u64 { base } else { "${base}_${prev + 1u64}" }
+        params[i].name = escape_blood_ident(final_raw)
+    }
+}
+
+/// Check if `columns` matches any catalog table 1:1 in column names, types, and nullability.
+priv fn match_table_model(pkg: SqlPackageConfig, cat: Catalog, columns: Vec<ResultColumn>) -> Option<str> {
+    if columns.len() == 0u64 { return .None }
+    let enum_names: Vec<str> = cat.enum_names()
+    for t in 0u64..cat.tables.len() {
+        let td: TableDef = cat.tables[t]
+        if td.columns.len() != columns.len() { continue }
+        let all_match: bool = for c in 0u64..td.columns.len() {
+            let cd: ColumnDef = td.columns[c]
+            let rc: ResultColumn = columns[c]
+            if ascii_lower(cd.name) != ascii_lower(rc.sql_name) {
+                break false
+            }
+            let expected: BloodType = map_sql_type(pkg.engine, cd.sql_type, cd.nullable, enum_names, pkg.overrides, td.name, cd.name)
+            if expected.name != rc.blood_type.name || expected.nullable != rc.blood_type.nullable {
+                break false
+            }
+        } else { true }
+        if all_match {
+            return .Some(to_pascal_case(singularize(td.name)))
+        }
+    }
+    .None
+}

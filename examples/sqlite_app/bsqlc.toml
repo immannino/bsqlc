@@ -1,0 +1,15 @@
+version = "1"
+
+[[sql]]
+engine = "sqlite"
+schema = ["migrations/"]
+queries = ["queries/"]
+out = "src/db"
+namespace = "sqlite_app.db"
+emit_json_tags = true
+emit_eq_show = true
+emit_service = true
+params_struct_threshold = 3
+strict_order_by = true
+forbid_select_star = true
+require_where_on_mutation = true

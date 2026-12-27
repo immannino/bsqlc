@@ -1,0 +1,96 @@
+/// End-to-end tests for codegen determinism, CLI roundtrip (`init`, `vet`, `schema`, `generate`, `check`, `--prune`),
+/// and safe orphan pruning.
+namespace bsqlc;
+
+test "quote_blood_str_escapes_dollar_and_quotes" {
+    assert quote_blood_str("SELECT '$100' AS price") == "\"SELECT '$$100' AS price\""
+    assert quote_blood_str("a\"b\\c\nd") == "\"a\\\"b\\\\c\\nd\""
+}
+
+test "cli_roundtrip_init_vet_schema_generate_check_and_prune" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bsqlc_e2e_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let root: str = tmp.path().clone()
+        let cfg_path: str = std.path.join(root, "bsqlc.toml")
+
+        // 1. `bsqlc init --engine sqlite --dir <tmp>`
+        let init_out: Outcome = run_cli(["init", "--engine", "sqlite", "--dir", root.clone()])
+        assert init_out.code == 0u8
+        assert std.sys.Fs.exists(cfg_path)?
+
+        // 2. `bsqlc vet --config <cfg> --json`
+        let vet_out: Outcome = run_cli(["vet", "--config", cfg_path.clone(), "--json"])
+        assert vet_out.code == 0u8
+        assert vet_out.stdout.contains("\"ok\":true")
+
+        // 3. `bsqlc schema --config <cfg> --json`
+        let schema_out: Outcome = run_cli(["schema", "--config", cfg_path.clone(), "--json"])
+        assert schema_out.code == 0u8
+        assert schema_out.stdout.contains("\"name\":\"users\"")
+        assert schema_out.stdout.contains("\"model\":\"User\"")
+
+        // 4. `bsqlc generate --config <cfg>`
+        let gen1: Outcome = run_cli(["generate", "--config", cfg_path.clone()])
+        assert gen1.code == 0u8
+        let out_dir: str = std.path.join(root, "src/db")
+        let models_path: str = std.path.join(out_dir, "models.gen.blood")
+        let users_path: str = std.path.join(out_dir, "users.gen.blood")
+        let querier_path: str = std.path.join(out_dir, "querier.gen.blood")
+        let manifest_path: str = std.path.join(out_dir, "bsqlc.manifest")
+        assert std.sys.Fs.exists(models_path)?
+        assert std.sys.Fs.exists(users_path)?
+        assert std.sys.Fs.exists(querier_path)?
+        assert std.sys.Fs.exists(manifest_path)?
+
+        // 5. Byte-for-byte determinism check on second generate + `bsqlc check`
+        let snap_models: str = std.sys.Fs.read_text(models_path)?
+        let snap_users: str = std.sys.Fs.read_text(users_path)?
+        let gen2: Outcome = run_cli(["generate", "--config", cfg_path.clone(), "--json"])
+        assert gen2.code == 0u8
+        assert gen2.stdout.contains("\"written\":[]")
+        assert std.sys.Fs.read_text(models_path)? == snap_models
+        assert std.sys.Fs.read_text(users_path)? == snap_users
+
+        let chk1: Outcome = run_cli(["check", "--config", cfg_path.clone()])
+        assert chk1.code == 0u8
+
+        // 6. Hand-edit generated file -> `check` exits 1 with drift
+        let drifted: str = "${snap_users}\n// hand edit\n"
+        let drift_bytes: [u8] = drifted
+        std.sys.Fs.write_atomic(users_path, drift_bytes)?
+        let chk_drift: Outcome = run_cli(["check", "--config", cfg_path.clone()])
+        assert chk_drift.code == 1u8
+        assert chk_drift.stderr.contains("drifted")
+
+        // Regenerate fixes drift
+        let gen3: Outcome = run_cli(["generate", "--config", cfg_path.clone()])
+        assert gen3.code == 0u8
+        assert run_cli(["check", "--config", cfg_path.clone()]).code == 0u8
+
+        // 7. Add a second query file + a hand-written helper file, generate, then remove the second query file and `--prune`.
+        let extra_q: str = std.path.join(root, "queries/extra.sql")
+        let extra_q_bytes: [u8] = "-- name: CountUsers :one\nSELECT count(*) FROM users;\n"
+        std.sys.Fs.write_atomic(extra_q, extra_q_bytes)?
+        let hand_file: str = std.path.join(out_dir, "custom_helpers.blood")
+        let hand_bytes: [u8] = "namespace db;\npub fn helper() -> i64 { 42 }\n"
+        std.sys.Fs.write_atomic(hand_file, hand_bytes)?
+
+        assert run_cli(["generate", "--config", cfg_path.clone()]).code == 0u8
+        let extra_gen: str = std.path.join(out_dir, "extra.gen.blood")
+        assert std.sys.Fs.exists(extra_gen)?
+
+        // Remove `queries/extra.sql` -> `check` fails with stale file (exit 1)
+        std.sys.Fs.remove(extra_q)?
+        let chk_stale: Outcome = run_cli(["check", "--config", cfg_path.clone()])
+        assert chk_stale.code == 1u8
+        assert chk_stale.stderr.contains("stale")
+
+        // `generate --prune` deletes `extra.gen.blood` but NEVER deletes hand-written `custom_helpers.blood`!
+        let gen_prune: Outcome = run_cli(["generate", "--config", cfg_path.clone(), "--prune"])
+        assert gen_prune.code == 0u8
+        assert !std.sys.Fs.exists(extra_gen)?
+        assert std.sys.Fs.exists(hand_file)?
+        assert run_cli(["check", "--config", cfg_path.clone()]).code == 0u8
+    }
+}

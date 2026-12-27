@@ -1,0 +1,533 @@
+/// Multi-dialect SQL lexer, migration down-section stripper, and statement splitter.
+namespace bsqlc;
+
+/// Kind of SQL lexical token.
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    Ident,
+    QuotedIdent,
+    StringLit,
+    NumberLit,
+    PositionalParam,
+    AnonParam,
+    DoubleColon,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Comma,
+    Semicolon,
+    Dot,
+    Star,
+    Eq,
+    NotEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Plus,
+    Minus,
+    Slash,
+    Percent,
+    Concat,
+    Other,
+    Eof,
+}
+
+/// One SQL token with source byte range (`start..end`) and 1-based `line`.
+@derive(Eq, Show)
+pub struct Token {
+    pub kind: TokenKind,
+    /// Unquoted value for `QuotedIdent`, raw lexeme for others.
+    pub text: str,
+    /// Exact original source slice `source[start..end]`.
+    pub raw: str,
+    pub start: u64,
+    pub end: u64,
+    pub line: u64,
+}
+
+/// Return true if `tok` is an unquoted identifier matching `kw` (ASCII case-insensitive).
+pub fn Token.is_kw(tok: Token, kw: str) -> bool {
+    (tok.kind is .Ident) && ascii_upper(tok.text) == kw
+}
+
+/// Return true if `tok` is either an unquoted or quoted identifier.
+pub fn Token.is_ident_like(tok: Token) -> bool {
+    tok.kind is .Ident || tok.kind is .QuotedIdent
+}
+
+/// Strip migration "Down" sections from a SQL schema/migration file.
+/// Supports `-- +tofu Up`/`-- +tofu Down`, `-- +goose Up`/`-- +goose Down`,
+/// and `-- migrate:up`/`-- migrate:down` markers (case-insensitive).
+/// Lines before the first marker are preserved; lines after a Down marker are skipped
+/// until the next Up marker or EOF.
+pub fn strip_migration_down(source: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(source.len())
+    let in_down: bool = false
+    let pos: u64 = 0u64
+    let n: u64 = source.len()
+    while pos < n {
+        let line_start: u64 = pos
+        while pos < n && source.byte(pos) != '\n' {
+            pos += 1u64
+        }
+        let line_end: u64 = pos
+        let has_nl: bool = pos < n
+        if has_nl { pos += 1u64 }
+        let line: str = source[line_start..line_end]
+        let marker: i8 = detect_migration_marker(line)
+        if marker == 1i8 {
+            in_down = false
+            // Keep a blank line so line numbers stay aligned.
+            if has_nl { out.push_byte('\n') }
+        } else if marker == -1i8 {
+            in_down = true
+            if has_nl { out.push_byte('\n') }
+        } else if in_down {
+            if has_nl { out.push_byte('\n') }
+        } else {
+            out.push_str(line)
+            if has_nl { out.push_byte('\n') }
+        }
+    }
+    out.to_str() ?? source.clone()
+}
+
+/// Returns `1` for an Up marker, `-1` for a Down marker, `0` otherwise.
+priv fn detect_migration_marker(line: str) -> i8 {
+    let t: str = collapse_ws(ascii_lower(line))
+    if !t.starts_with("--") { return 0i8 }
+    let body: str = t[2u64..t.len()].trim()
+    if body == "+tofu up" || body == "+goose up" || body == "migrate:up"
+        || body.starts_with("+tofu up ") || body.starts_with("+goose up ") || body.starts_with("migrate:up ") {
+        1i8
+    } else if body == "+tofu down" || body == "+goose down" || body == "migrate:down"
+        || body.starts_with("+tofu down ") || body.starts_with("+goose down ") || body.starts_with("migrate:down ") {
+        -1i8
+    } else {
+        0i8
+    }
+}
+
+priv fn is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128u8
+}
+
+priv fn is_ident_cont(c: u8) -> bool {
+    is_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12u8
+}
+
+/// Try to match a PostgreSQL dollar-quote opening delimiter (`$$` or `$tag$`) at `pos`.
+/// Returns the end offset of the opening delimiter if matched.
+priv fn match_dollar_tag(s: str, pos: u64) -> Option<u64> {
+    let n: u64 = s.len()
+    if pos >= n || s.byte(pos) != '$' { return .None }
+    let j: u64 = pos + 1u64
+    if j < n && s.byte(j) == '$' {
+        return .Some(j + 1u64)
+    }
+    if j < n && is_ident_start(s.byte(j)) {
+        j += 1u64
+        while j < n && is_ident_cont(s.byte(j)) {
+            j += 1u64
+        }
+        if j < n && s.byte(j) == '$' {
+            return .Some(j + 1u64)
+        }
+    }
+    .None
+}
+
+/// Tokenize SQL text for `engine`, skipping whitespace and SQL comments (`-- ...`, `/* ... */`,
+/// MySQL `# ...`). Always appends a trailing `TokenKind.Eof`.
+pub fn lex_sql(engine: Engine, source: str) -> Vec<Token> {
+    let tokens: Vec<Token> = []
+    let n: u64 = source.len()
+    let i: u64 = 0u64
+    let line: u64 = 1u64
+
+    while i < n {
+        let c: u8 = source.byte(i)
+        if is_ws(c) {
+            if c == '\n' { line += 1u64 }
+            i += 1u64
+            continue
+        }
+        // Line comment `-- ...`
+        if c == '-' && i + 1u64 < n && source.byte(i + 1u64) == '-' {
+            i += 2u64
+            while i < n && source.byte(i) != '\n' { i += 1u64 }
+            continue
+        }
+        // MySQL `#` line comment
+        if (engine is .Mysql) && c == '#' {
+            i += 1u64
+            while i < n && source.byte(i) != '\n' { i += 1u64 }
+            continue
+        }
+        // Block comment `/* ... */` (supports PG nesting)
+        if c == '/' && i + 1u64 < n && source.byte(i + 1u64) == '*' {
+            i += 2u64
+            let depth: u64 = 1u64
+            while i < n && depth > 0u64 {
+                if source.byte(i) == '\n' {
+                    line += 1u64
+                    i += 1u64
+                } else if source.byte(i) == '/' && i + 1u64 < n && source.byte(i + 1u64) == '*' && (engine is .Postgresql) {
+                    depth += 1u64
+                    i += 2u64
+                } else if source.byte(i) == '*' && i + 1u64 < n && source.byte(i + 1u64) == '/' {
+                    depth -= 1u64
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+            }
+            continue
+        }
+
+        let start: u64 = i
+        let tok_line: u64 = line
+
+        // Single-quoted string literal `'...'`
+        if c == '\'' {
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            i += 1u64
+            while i < n {
+                let ch: u8 = source.byte(i)
+                if ch == '\n' { line += 1u64 }
+                if ch == '\'' {
+                    if i + 1u64 < n && source.byte(i + 1u64) == '\'' {
+                        buf.push_byte('\'')
+                        i += 2u64
+                        continue
+                    }
+                    i += 1u64
+                    break
+                }
+                if (engine is .Mysql) && ch == '\\' && i + 1u64 < n {
+                    let esc: u8 = source.byte(i + 1u64)
+                    if esc == '\n' { line += 1u64 }
+                    buf.push_byte(esc)
+                    i += 2u64
+                    continue
+                }
+                buf.push_byte(ch)
+                i += 1u64
+            }
+            let raw: str = source[start..i].clone()
+            tokens.push(Token {
+                kind: .StringLit,
+                text: buf.to_str() ?? raw.clone(),
+                raw,
+                start,
+                end: i,
+                line: tok_line,
+            })
+            continue
+        }
+
+        // PostgreSQL dollar-quoted string `$$...$$` or `$tag$...$tag$`
+        if c == '$' && match_dollar_tag(source, i) is .Some(tag_end) {
+            let tag: str = source[start..tag_end].clone()
+            let content_start: u64 = tag_end
+            i = tag_end
+            while i < n {
+                if source.byte(i) == '\n' { line += 1u64 }
+                if source.byte(i) == '$' && i + tag.len() <= n && source[i..i + tag.len()] == tag {
+                    let content_end: u64 = i
+                    i += tag.len()
+                    let raw: str = source[start..i].clone()
+                    tokens.push(Token {
+                        kind: .StringLit,
+                        text: source[content_start..content_end].clone(),
+                        raw,
+                        start,
+                        end: i,
+                        line: tok_line,
+                    })
+                    break
+                }
+                i += 1u64
+            }
+            if i == n && (tokens.len() == 0u64 || tokens[tokens.len() - 1u64].start != start) {
+                let raw: str = source[start..i].clone()
+                tokens.push(Token {
+                    kind: .StringLit,
+                    text: source[content_start..i].clone(),
+                    raw,
+                    start,
+                    end: i,
+                    line: tok_line,
+                })
+            }
+            continue
+        }
+
+        // Positional parameter `$1`, `$2`, ...
+        if c == '$' && i + 1u64 < n && is_digit(source.byte(i + 1u64)) {
+            i += 1u64
+            while i < n && is_digit(source.byte(i)) { i += 1u64 }
+            let raw: str = source[start..i].clone()
+            tokens.push(Token {
+                kind: .PositionalParam,
+                text: raw.clone(),
+                raw,
+                start,
+                end: i,
+                line: tok_line,
+            })
+            continue
+        }
+
+        // `?` or SQLite `?1`
+        if c == '?' {
+            i += 1u64
+            if i < n && is_digit(source.byte(i)) {
+                while i < n && is_digit(source.byte(i)) { i += 1u64 }
+                let raw: str = source[start..i].clone()
+                tokens.push(Token {
+                    kind: .PositionalParam,
+                    text: raw.clone(),
+                    raw,
+                    start,
+                    end: i,
+                    line: tok_line,
+                })
+            } else {
+                tokens.push(Token {
+                    kind: .AnonParam,
+                    text: "?",
+                    raw: "?",
+                    start,
+                    end: i,
+                    line: tok_line,
+                })
+            }
+            continue
+        }
+
+        // Double-quoted identifier `"..."`
+        if c == '"' {
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            i += 1u64
+            while i < n {
+                let ch: u8 = source.byte(i)
+                if ch == '\n' { line += 1u64 }
+                if ch == '"' {
+                    if i + 1u64 < n && source.byte(i + 1u64) == '"' {
+                        buf.push_byte('"')
+                        i += 2u64
+                        continue
+                    }
+                    i += 1u64
+                    break
+                }
+                buf.push_byte(ch)
+                i += 1u64
+            }
+            let raw: str = source[start..i].clone()
+            tokens.push(Token {
+                kind: .QuotedIdent,
+                text: buf.to_str() ?? raw.clone(),
+                raw,
+                start,
+                end: i,
+                line: tok_line,
+            })
+            continue
+        }
+
+        // Backtick-quoted identifier `` `...` `` (MySQL / SQLite)
+        if c == '`' {
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            i += 1u64
+            while i < n {
+                let ch: u8 = source.byte(i)
+                if ch == '\n' { line += 1u64 }
+                if ch == '`' {
+                    if i + 1u64 < n && source.byte(i + 1u64) == '`' {
+                        buf.push_byte('`')
+                        i += 2u64
+                        continue
+                    }
+                    i += 1u64
+                    break
+                }
+                buf.push_byte(ch)
+                i += 1u64
+            }
+            let raw: str = source[start..i].clone()
+            tokens.push(Token {
+                kind: .QuotedIdent,
+                text: buf.to_str() ?? raw.clone(),
+                raw,
+                start,
+                end: i,
+                line: tok_line,
+            })
+            continue
+        }
+
+        // SQLite bracket-quoted identifier `[...]` (only when content is non-empty and not `[]` array suffix)
+        if (engine is .Sqlite) && c == '[' && i + 1u64 < n && source.byte(i + 1u64) != ']' {
+            let close: Option<u64> = .None
+            let j: u64 = i + 1u64
+            while j < n && source.byte(j) != '\n' {
+                if source.byte(j) == ']' {
+                    close = .Some(j)
+                    break
+                }
+                j += 1u64
+            }
+            if close is .Some(end_idx) {
+                let inner: str = source[i + 1u64..end_idx].clone()
+                i = end_idx + 1u64
+                let raw: str = source[start..i].clone()
+                tokens.push(Token {
+                    kind: .QuotedIdent,
+                    text: inner,
+                    raw,
+                    start,
+                    end: i,
+                    line: tok_line,
+                })
+                continue
+            }
+        }
+
+        // Number literal
+        if is_digit(c) {
+            i += 1u64
+            while i < n && (is_digit(source.byte(i)) || source.byte(i) == '_') { i += 1u64 }
+            if i + 1u64 < n && source.byte(i) == '.' && is_digit(source.byte(i + 1u64)) {
+                i += 1u64
+                while i < n && (is_digit(source.byte(i)) || source.byte(i) == '_') { i += 1u64 }
+            }
+            let raw: str = source[start..i].clone()
+            tokens.push(Token {
+                kind: .NumberLit,
+                text: raw.clone(),
+                raw,
+                start,
+                end: i,
+                line: tok_line,
+            })
+            continue
+        }
+
+        // Unquoted identifier or keyword
+        if is_ident_start(c) {
+            i += 1u64
+            while i < n && is_ident_cont(source.byte(i)) { i += 1u64 }
+            let raw: str = source[start..i].clone()
+            tokens.push(Token {
+                kind: .Ident,
+                text: raw.clone(),
+                raw,
+                start,
+                end: i,
+                line: tok_line,
+            })
+            continue
+        }
+
+        // Two-character operators
+        if i + 1u64 < n {
+            let c2: u8 = source.byte(i + 1u64)
+            if c == ':' && c2 == ':' {
+                i += 2u64
+                tokens.push(Token { kind: .DoubleColon, text: "::", raw: "::", start, end: i, line: tok_line })
+                continue
+            }
+            if (c == '!' && c2 == '=') || (c == '<' && c2 == '>') {
+                i += 2u64
+                let raw: str = source[start..i].clone()
+                tokens.push(Token { kind: .NotEq, text: raw.clone(), raw, start, end: i, line: tok_line })
+                continue
+            }
+            if c == '<' && c2 == '=' {
+                i += 2u64
+                tokens.push(Token { kind: .Le, text: "<=", raw: "<=", start, end: i, line: tok_line })
+                continue
+            }
+            if c == '>' && c2 == '=' {
+                i += 2u64
+                tokens.push(Token { kind: .Ge, text: ">=", raw: ">=", start, end: i, line: tok_line })
+                continue
+            }
+            if c == '|' && c2 == '|' {
+                i += 2u64
+                tokens.push(Token { kind: .Concat, text: "||", raw: "||", start, end: i, line: tok_line })
+                continue
+            }
+        }
+
+        // Single-character punctuation/operators
+        i += 1u64
+        let raw: str = source[start..i].clone()
+        let kind: TokenKind = if c == '(' { .LParen }
+            else if c == ')' { .RParen }
+            else if c == '[' { .LBracket }
+            else if c == ']' { .RBracket }
+            else if c == ',' { .Comma }
+            else if c == ';' { .Semicolon }
+            else if c == '.' { .Dot }
+            else if c == '*' { .Star }
+            else if c == '=' { .Eq }
+            else if c == '<' { .Lt }
+            else if c == '>' { .Gt }
+            else if c == '+' { .Plus }
+            else if c == '-' { .Minus }
+            else if c == '/' { .Slash }
+            else if c == '%' { .Percent }
+            else { .Other }
+        tokens.push(Token { kind, text: raw.clone(), raw, start, end: i, line: tok_line })
+    }
+
+    tokens.push(Token { kind: .Eof, text: "", raw: "", start: n, end: n, line })
+    tokens
+}
+
+/// Split a token stream into top-level statements separated by semicolons (ignoring semicolons
+/// inside parentheses). Each returned slice is a `Vec<Token>` without the trailing semicolon
+/// and with an `Eof` terminator.
+pub fn split_token_statements(tokens: Vec<Token>) -> Vec<Vec<Token>> {
+    let stmts: Vec<Vec<Token>> = []
+    let cur: Vec<Token> = []
+    let depth: u64 = 0u64
+    for i in 0u64..tokens.len() {
+        let tok: Token = tokens[i]
+        if tok.kind is .Eof { break }
+        if tok.kind is .LParen {
+            depth += 1u64
+            cur.push(tok.clone())
+        } else if tok.kind is .RParen {
+            if depth > 0u64 { depth -= 1u64 }
+            cur.push(tok.clone())
+        } else if (tok.kind is .Semicolon) && depth == 0u64 {
+            if cur.len() > 0u64 {
+                cur.push(Token { kind: .Eof, text: "", raw: "", start: tok.start, end: tok.start, line: tok.line })
+                stmts.push(cur)
+                cur = []
+            }
+        } else {
+            cur.push(tok.clone())
+        }
+    }
+    if cur.len() > 0u64 {
+        let last: Token = cur[cur.len() - 1u64]
+        cur.push(Token { kind: .Eof, text: "", raw: "", start: last.end, end: last.end, line: last.line })
+        stmts.push(cur)
+    }
+    stmts
+}

@@ -1,0 +1,119 @@
+/// End-to-end runtime verification of `bsqlc`-generated code against `sql.sqlite.Memory`
+/// and a mocked `Querier` service layer.
+namespace sqlite_app;
+
+priv const MIGRATION_SQL: str = """
+CREATE TABLE users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    email TEXT NOT NULL UNIQUE,
+    display_name TEXT NOT NULL,
+    bio TEXT
+);
+CREATE TABLE posts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    author_id INTEGER NOT NULL REFERENCES users(id),
+    title TEXT NOT NULL,
+    published INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+test "generated_queries_run_end_to_end_on_sqlite_memory" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script(MIGRATION_SQL)?
+
+        // Create users via generated Params struct + :returning_one
+        let ada: sqlite_app.db.User = sqlite_app.db.create_user(sqlite_app.db.CreateUserParams {
+            email: "ada@example.com",
+            display_name: "Ada Lovelace",
+            bio: .Some("Analytical engine pioneer"),
+        })?
+        let grace: sqlite_app.db.User = sqlite_app.db.create_user(sqlite_app.db.CreateUserParams {
+            email: "grace@example.com",
+            display_name: "Grace Hopper",
+            bio: .None,
+        })?
+        assert ada.id == 1i64
+        assert grace.id == 2i64
+        assert grace.bio is .None
+
+        // Scalar :one and :opt
+        assert sqlite_app.db.count_users()? == 2i64
+        assert sqlite_app.db.get_display_name(ada.id)? == .Some("Ada Lovelace")
+        assert sqlite_app.db.get_display_name(999i64)? is .None
+
+        // :one, :opt, :many
+        let fetched: sqlite_app.db.User = sqlite_app.db.get_user(ada.id)?
+        assert fetched == ada
+        let by_email: Option<sqlite_app.db.User> = sqlite_app.db.find_user_by_email("grace@example.com")?
+        assert by_email == .Some(grace.clone())
+        assert sqlite_app.db.find_user_by_email("nobody@example.com")? is .None
+        assert sqlite_app.db.list_users()?.len() == 2u64
+
+        // sqlc.slice('ids') -> sql.list(ids)
+        let subset: Vec<sqlite_app.db.User> = sqlite_app.db.find_users_by_ids([grace.id, ada.id])?
+        assert subset.len() == 2u64
+        assert subset[0u64].id == ada.id
+        assert subset[1u64].id == grace.id
+
+        // :execrows
+        let changed: i64 = sqlite_app.db.update_user_bio(.Some("Compiler pioneer"), grace.id)?
+        assert changed == 1i64
+        assert sqlite_app.db.get_user(grace.id)?.bio == .Some("Compiler pioneer")
+
+        // Create post for Ada only, then verify LEFT JOIN nullability + COALESCE
+        let post: sqlite_app.db.Post = sqlite_app.db.create_post(sqlite_app.db.CreatePostParams {
+            author_id: ada.id,
+            title: "Note G",
+            published: 1i64,
+        })?
+        assert post.title == "Note G"
+
+        let joined: Vec<sqlite_app.db.ListUsersWithPostsRow> = sqlite_app.db.list_users_with_posts()?
+        assert joined.len() == 2u64
+        assert joined[0u64].email == "ada@example.com"
+        assert joined[0u64].post_title == .Some("Note G")
+        assert joined[0u64].is_published == 1i64
+        assert joined[1u64].email == "grace@example.com"
+        assert joined[1u64].post_title is .None
+        assert joined[1u64].is_published == 0i64
+
+        // Run through generated `QuerierLive` service layer
+        provide { sqlite_app.db.QuerierLive } {
+            assert sqlite_app.db.Querier.count_users()? == 2i64
+            sqlite_app.db.Querier.delete_user(grace.id)?
+            assert sqlite_app.db.Querier.count_users()? == 1i64
+        }
+    }
+}
+
+/// Application logic depending only on `sqlite_app.db.Querier` — testable with zero database!
+pub fn greeting_for_user(id: i64) -> str needs { sqlite_app.db.Querier } fails { sql.Error } {
+    let u: sqlite_app.db.User = sqlite_app.db.Querier.get_user(id)?
+    "Hello, ${u.display_name}!"
+}
+
+priv layer MockQuerier: sqlite_app.db.Querier {
+    fn create_post(_params: sqlite_app.db.CreatePostParams) -> sqlite_app.db.Post fails { sql.Error } {
+        fail sql.Error.Usage
+    }
+    fn list_users_with_posts() -> Vec<sqlite_app.db.ListUsersWithPostsRow> fails { sql.Error } { [] }
+    fn get_user(id: i64) -> sqlite_app.db.User fails { sql.Error } {
+        sqlite_app.db.User { id, email: "mock@example.com", display_name: "Mock User", bio: .None }
+    }
+    fn find_user_by_email(_email: str) -> Option<sqlite_app.db.User> fails { sql.Error } { .None }
+    fn list_users() -> Vec<sqlite_app.db.User> fails { sql.Error } { [] }
+    fn count_users() -> i64 fails { sql.Error } { 1i64 }
+    fn get_display_name(_id: i64) -> Option<str> fails { sql.Error } { .Some("Mock User") }
+    fn create_user(_params: sqlite_app.db.CreateUserParams) -> sqlite_app.db.User fails { sql.Error } {
+        fail sql.Error.Usage
+    }
+    fn find_users_by_ids(_ids: [i64]) -> Vec<sqlite_app.db.User> fails { sql.Error } { [] }
+    fn update_user_bio(_bio: Option<str>, _id: i64) -> i64 fails { sql.Error } { 0i64 }
+    fn delete_user(_id: i64) fails { sql.Error } {}
+}
+
+test "generated_querier_service_supports_database_free_mocking" {
+    provide { MockQuerier } {
+        assert greeting_for_user(42i64)? == "Hello, Mock User!"
+    }
+}

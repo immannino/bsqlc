@@ -1,0 +1,881 @@
+/// Multi-dialect SQL DDL catalog (`CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`,
+/// `CREATE TYPE ... AS ENUM`, `CREATE VIEW`, etc.).
+namespace bsqlc;
+
+/// A PostgreSQL `CREATE TYPE ... AS ENUM (...)` definition.
+@derive(Eq, Show)
+pub struct EnumDef {
+    pub name: str,
+    pub values: Vec<str>,
+    pub source_file: str,
+}
+
+/// One column in a table or view.
+@derive(Eq, Show)
+pub struct ColumnDef {
+    pub name: str,
+    pub sql_type: str,
+    pub nullable: bool,
+    pub is_primary_key: bool = false,
+    pub is_unique: bool = false,
+    pub has_default: bool = false,
+}
+
+/// One table or view in the resolved schema catalog.
+@derive(Eq, Show)
+pub struct TableDef {
+    pub name: str,
+    pub is_view: bool = false,
+    pub columns: Vec<ColumnDef>,
+    pub source_file: str,
+}
+
+/// Resolved schema catalog across all schema/migration files.
+@derive(Eq, Show)
+pub struct Catalog {
+    pub tables: Vec<TableDef> = [],
+    pub enums: Vec<EnumDef> = [],
+}
+
+/// Create an empty schema catalog.
+pub fn Catalog.new() -> Catalog {
+    Catalog { tables: [], enums: [] }
+}
+
+/// Find a table or view by name (case-insensitive).
+pub fn Catalog.find_table(cat: Catalog, name: str) -> Option<TableDef> {
+    let want: str = ascii_lower(name)
+    for i in 0u64..cat.tables.len() {
+        if ascii_lower(cat.tables[i].name) == want {
+            return .Some(cat.tables[i].clone())
+        }
+    }
+    .None
+}
+
+/// Find the index of a table or view by name (case-insensitive).
+pub fn Catalog.find_table_index(cat: Catalog, name: str) -> Option<u64> {
+    let want: str = ascii_lower(name)
+    for i in 0u64..cat.tables.len() {
+        if ascii_lower(cat.tables[i].name) == want {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Return all declared enum names in the catalog.
+pub fn Catalog.enum_names(cat: Catalog) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(cat.enums.len())
+    for i in 0u64..cat.enums.len() {
+        out.push(cat.enums[i].name.clone())
+    }
+    out
+}
+
+/// Find a column in `table` by name (case-insensitive).
+pub fn TableDef.find_column(table: TableDef, name: str) -> Option<ColumnDef> {
+    let want: str = ascii_lower(name)
+    for i in 0u64..table.columns.len() {
+        if ascii_lower(table.columns[i].name) == want {
+            return .Some(table.columns[i].clone())
+        }
+    }
+    .None
+}
+
+/// Deterministically sort tables and enums by name (preserving column order within each table).
+pub fn Catalog.sort_deterministic(mut cat: Catalog) {
+    cat.tables.sort_by { (a: TableDef, b: TableDef) -> Ordering =>
+        ascii_lower(a.name).cmp(ascii_lower(b.name))
+    }
+    cat.enums.sort_by { (a: EnumDef, b: EnumDef) -> Ordering =>
+        ascii_lower(a.name).cmp(ascii_lower(b.name))
+    }
+}
+
+/// Parse an identifier that may have a schema prefix (`public.users` -> `"users"`).
+priv fn parse_object_name(tokens: Vec<Token>, mut pos: u64) -> Option<str> {
+    if pos >= tokens.len() || !tokens[pos].is_ident_like() {
+        return .None
+    }
+    let name: str = tokens[pos].text.clone()
+    pos += 1u64
+    if pos + 1u64 < tokens.len() && (tokens[pos].kind is .Dot) && tokens[pos + 1u64].is_ident_like() {
+        name = tokens[pos + 1u64].text.clone()
+        pos += 2u64
+    }
+    .Some(name)
+}
+
+/// Skip balanced parentheses starting at `tokens[pos]` (which must be `LParen`).
+priv fn skip_parens(tokens: Vec<Token>, mut pos: u64) {
+    if pos >= tokens.len() || !(tokens[pos].kind is .LParen) { return }
+    let depth: u64 = 0u64
+    while pos < tokens.len() && !(tokens[pos].kind is .Eof) {
+        if tokens[pos].kind is .LParen {
+            depth += 1u64
+        } else if tokens[pos].kind is .RParen {
+            depth -= 1u64
+            if depth == 0u64 {
+                pos += 1u64
+                return
+            }
+        }
+        pos += 1u64
+    }
+}
+
+/// Collect tokens inside balanced parentheses into comma-separated groups.
+priv fn split_paren_items(tokens: Vec<Token>, open_idx: u64) -> (Vec<Vec<Token>>, u64) {
+    let groups: Vec<Vec<Token>> = []
+    let cur: Vec<Token> = []
+    let pos: u64 = open_idx + 1u64
+    let depth: u64 = 1u64
+    while pos < tokens.len() && !(tokens[pos].kind is .Eof) {
+        let tok: Token = tokens[pos]
+        if tok.kind is .LParen {
+            depth += 1u64
+            cur.push(tok.clone())
+        } else if tok.kind is .RParen {
+            depth -= 1u64
+            if depth == 0u64 {
+                if cur.len() > 0u64 { groups.push(cur) }
+                return (groups, pos + 1u64)
+            }
+            cur.push(tok.clone())
+        } else if (tok.kind is .Comma) && depth == 1u64 {
+            if cur.len() > 0u64 {
+                groups.push(cur)
+                cur = []
+            }
+        } else {
+            cur.push(tok.clone())
+        }
+        pos += 1u64
+    }
+    if cur.len() > 0u64 { groups.push(cur) }
+    (groups, pos)
+}
+
+priv fn is_table_constraint_start(tok: Token) -> bool {
+    tok.is_kw("CONSTRAINT") || tok.is_kw("PRIMARY") || tok.is_kw("UNIQUE")
+        || tok.is_kw("FOREIGN") || tok.is_kw("CHECK") || tok.is_kw("INDEX")
+        || tok.is_kw("KEY") || tok.is_kw("FULLTEXT") || tok.is_kw("SPATIAL")
+        || tok.is_kw("EXCLUDE")
+}
+
+priv fn is_column_constraint_kw(tok: Token) -> bool {
+    tok.is_kw("NOT") || tok.is_kw("NULL") || tok.is_kw("PRIMARY")
+        || tok.is_kw("UNIQUE") || tok.is_kw("DEFAULT") || tok.is_kw("REFERENCES")
+        || tok.is_kw("CHECK") || tok.is_kw("CONSTRAINT") || tok.is_kw("GENERATED")
+        || tok.is_kw("COLLATE") || tok.is_kw("AUTO_INCREMENT") || tok.is_kw("AUTOINCREMENT")
+        || tok.is_kw("COMMENT") || tok.is_kw("ON") || tok.is_kw("AS")
+        || tok.is_kw("STORED") || tok.is_kw("VIRTUAL") || tok.is_kw("INVISIBLE")
+        || tok.is_kw("VISIBLE") || tok.is_kw("FIRST") || tok.is_kw("AFTER")
+}
+
+/// Parse a SQL data type starting at `tokens[pos]`, advancing `pos` past type modifiers
+/// (e.g. `VARCHAR(255)`, `DOUBLE PRECISION`, `TIMESTAMP WITH TIME ZONE`, `BIGINT UNSIGNED`, `TEXT[]`).
+pub fn parse_sql_type_tokens(tokens: Vec<Token>, mut pos: u64) -> str {
+    let parts: Vec<str> = []
+    if pos >= tokens.len() || (tokens[pos].kind is .Eof) {
+        return "TEXT"
+    }
+    // Optional schema-qualified type name (e.g. `public.order_status`)
+    if tokens[pos].is_ident_like() {
+        let first: str = tokens[pos].text.clone()
+        pos += 1u64
+        if pos + 1u64 < tokens.len() && (tokens[pos].kind is .Dot) && tokens[pos + 1u64].is_ident_like() {
+            parts.push("${first}.${tokens[pos + 1u64].text}")
+            pos += 2u64
+        } else {
+            parts.push(first)
+        }
+    } else {
+        return "TEXT"
+    }
+
+    // Consume multi-word type continuations and optional `(n, m)` and `[]` suffixes.
+    loop {
+        if pos >= tokens.len() || (tokens[pos].kind is .Eof) { break }
+        let tok: Token = tokens[pos]
+        if tok.kind is .LParen {
+            let start_p: u64 = pos
+            skip_parens(tokens, mut pos)
+            let pbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+            for j in start_p..pos {
+                pbuf.push_str(tokens[j].raw)
+            }
+            let ptext: str = pbuf.to_str() ?? ""
+            if parts.len() > 0u64 {
+                let last_idx: u64 = parts.len() - 1u64
+                parts[last_idx] = "${parts[last_idx]}${ptext}"
+            } else {
+                parts.push(ptext)
+            }
+            continue
+        }
+        if (tok.kind is .LBracket) && pos + 1u64 < tokens.len() && (tokens[pos + 1u64].kind is .RBracket) {
+            if parts.len() > 0u64 {
+                let last_idx: u64 = parts.len() - 1u64
+                parts[last_idx] = "${parts[last_idx]}[]"
+            }
+            pos += 2u64
+            continue
+        }
+        if is_column_constraint_kw(tok) { break }
+        // Multi-word SQL type keywords.
+        if tok.is_kw("PRECISION") || tok.is_kw("VARYING") || tok.is_kw("UNSIGNED")
+            || tok.is_kw("SIGNED") || tok.is_kw("ZEROFILL") || tok.is_kw("INT")
+            || tok.is_kw("INTEGER") || tok.is_kw("CHARACTER") || tok.is_kw("CHAR")
+            || tok.is_kw("DOUBLE") || tok.is_kw("BIG") || tok.is_kw("SMALL")
+            || tok.is_kw("TINY") || tok.is_kw("LONG") || tok.is_kw("MEDIUM")
+            || tok.is_kw("TIME") || tok.is_kw("ZONE") || tok.is_kw("WITH")
+            || tok.is_kw("WITHOUT") || tok.is_kw("BINARY") || tok.is_kw("BIT")
+            || tok.is_kw("SET") {
+            // `CHARACTER SET utf8mb4` is a MySQL charset clause, not part of the type.
+            if tok.is_kw("CHARACTER") && pos + 1u64 < tokens.len() && tokens[pos + 1u64].is_kw("SET") {
+                break
+            }
+            parts.push(tok.text.clone())
+            pos += 1u64
+            continue
+        }
+        break
+    }
+
+    if parts.len() == 0u64 { "TEXT" } else { std.text.join(parts, " ") }
+}
+
+/// Parse one column definition (e.g. `email TEXT NOT NULL UNIQUE`).
+priv fn parse_column_def(item: Vec<Token>) -> Option<ColumnDef> {
+    if item.len() == 0u64 || !item[0u64].is_ident_like() {
+        return .None
+    }
+    let col_name: str = item[0u64].text.clone()
+    let pos: u64 = 1u64
+    let sql_type: str = if pos < item.len() && !is_column_constraint_kw(item[pos]) {
+        parse_sql_type_tokens(item, mut pos)
+    } else {
+        "TEXT"
+    }
+    let nullable: bool = true
+    let is_pk: bool = false
+    let is_unique: bool = false
+    let has_default: bool = false
+
+    let i: u64 = pos
+    while i < item.len() {
+        let tok: Token = item[i]
+        if tok.is_kw("NOT") && i + 1u64 < item.len() && item[i + 1u64].is_kw("NULL") {
+            nullable = false
+            i += 2u64
+            continue
+        }
+        if tok.is_kw("PRIMARY") && i + 1u64 < item.len() && item[i + 1u64].is_kw("KEY") {
+            is_pk = true
+            nullable = false
+            i += 2u64
+            continue
+        }
+        if tok.is_kw("UNIQUE") {
+            is_unique = true
+            i += 1u64
+            continue
+        }
+        if tok.is_kw("DEFAULT") {
+            has_default = true
+            i += 1u64
+            if i < item.len() && (item[i].kind is .LParen) {
+                skip_parens(item, mut i)
+            } else if i < item.len() {
+                i += 1u64
+            }
+            continue
+        }
+        if tok.kind is .LParen {
+            skip_parens(item, mut i)
+            continue
+        }
+        i += 1u64
+    }
+
+    // PG SERIAL / BIGSERIAL / SMALLSERIAL are implicitly NOT NULL + DEFAULT.
+    let lower_t: str = ascii_lower(sql_type)
+    if lower_t == "serial" || lower_t == "bigserial" || lower_t == "smallserial"
+        || lower_t == "serial2" || lower_t == "serial4" || lower_t == "serial8" {
+        nullable = false
+        has_default = true
+    }
+
+    .Some(ColumnDef {
+        name: col_name,
+        sql_type,
+        nullable,
+        is_primary_key: is_pk,
+        is_unique,
+        has_default,
+    })
+}
+
+/// Extract column names from a table-level `PRIMARY KEY (a, b)` or `UNIQUE (a, b)` constraint.
+priv fn extract_table_pk_cols(item: Vec<Token>) -> Vec<str> {
+    let pos: u64 = 0u64
+    if pos < item.len() && item[pos].is_kw("CONSTRAINT") {
+        pos += 2u64
+    }
+    if pos + 2u64 < item.len() && item[pos].is_kw("PRIMARY") && item[pos + 1u64].is_kw("KEY") {
+        pos += 2u64
+        if pos < item.len() && (item[pos].kind is .LParen) {
+            let (groups, _) = split_paren_items(item, pos)
+            let cols: Vec<str> = []
+            for i in 0u64..groups.len() {
+                if groups[i].len() > 0u64 && groups[i][0u64].is_ident_like() {
+                    cols.push(groups[i][0u64].text.clone())
+                }
+            }
+            return cols
+        }
+    }
+    []
+}
+
+priv fn apply_create_table(mut cat: Catalog, tokens: Vec<Token>, file: str, mut diags: Vec<Diagnostic>) {
+    let pos: u64 = 1u64 // after CREATE
+    while pos < tokens.len() && (tokens[pos].is_kw("TEMP") || tokens[pos].is_kw("TEMPORARY") || tokens[pos].is_kw("UNLOGGED")) {
+        pos += 1u64
+    }
+    if pos >= tokens.len() || !tokens[pos].is_kw("TABLE") { return }
+    pos += 1u64
+    // Optional IF NOT EXISTS
+    if pos + 2u64 < tokens.len() && tokens[pos].is_kw("IF") && tokens[pos + 1u64].is_kw("NOT") && tokens[pos + 2u64].is_kw("EXISTS") {
+        pos += 3u64
+    }
+    let .Some(table_name) = parse_object_name(tokens, mut pos) else {
+        diags.push(Diagnostic {
+            severity: .Error,
+            code: "ddl_syntax",
+            file: file.clone(),
+            line: tokens[0u64].line,
+            message: "CREATE TABLE missing table name",
+        })
+        return
+    }
+    // Find opening `(` of column list.
+    while pos < tokens.len() && !(tokens[pos].kind is .LParen) && !(tokens[pos].kind is .Eof) {
+        if tokens[pos].is_kw("AS") {
+            // `CREATE TABLE foo AS SELECT ...` — unsupported as typed table without columns.
+            return
+        }
+        pos += 1u64
+    }
+    if pos >= tokens.len() || !(tokens[pos].kind is .LParen) { return }
+
+    let (items, _) = split_paren_items(tokens, pos)
+    let columns: Vec<ColumnDef> = []
+    let pk_cols: Vec<str> = []
+
+    for i in 0u64..items.len() {
+        let item: Vec<Token> = items[i]
+        if item.len() == 0u64 { continue }
+        if is_table_constraint_start(item[0u64]) {
+            let pks: Vec<str> = extract_table_pk_cols(item)
+            for j in 0u64..pks.len() { pk_cols.push(pks[j].clone()) }
+        } else if parse_column_def(item) is .Some(col) {
+            columns.push(col)
+        }
+    }
+
+    // Apply table-level PRIMARY KEY non-nullability.
+    for i in 0u64..pk_cols.len() {
+        let want: str = ascii_lower(pk_cols[i])
+        for j in 0u64..columns.len() {
+            if ascii_lower(columns[j].name) == want {
+                columns[j].is_primary_key = true
+                columns[j].nullable = false
+            }
+        }
+    }
+
+    let tbl: TableDef = TableDef { name: table_name.clone(), is_view: false, columns, source_file: file.clone() }
+    if cat.find_table_index(table_name) is .Some(idx) {
+        cat.tables[idx] = tbl
+    } else {
+        cat.tables.push(tbl)
+    }
+}
+
+priv fn apply_create_type(mut cat: Catalog, tokens: Vec<Token>, file: str) {
+    // CREATE TYPE [schema.]name AS ENUM ('a', 'b', ...)
+    let pos: u64 = 2u64 // after CREATE TYPE
+    let .Some(type_name) = parse_object_name(tokens, mut pos) else { return }
+    if pos + 1u64 >= tokens.len() || !tokens[pos].is_kw("AS") || !tokens[pos + 1u64].is_kw("ENUM") {
+        return
+    }
+    pos += 2u64
+    if pos >= tokens.len() || !(tokens[pos].kind is .LParen) { return }
+    let (items, _) = split_paren_items(tokens, pos)
+    let values: Vec<str> = []
+    for i in 0u64..items.len() {
+        if items[i].len() > 0u64 && (items[i][0u64].kind is .StringLit) {
+            values.push(items[i][0u64].text.clone())
+        }
+    }
+    let want: str = ascii_lower(type_name)
+    for i in 0u64..cat.enums.len() {
+        if ascii_lower(cat.enums[i].name) == want {
+            cat.enums[i] = EnumDef { name: type_name, values, source_file: file.clone() }
+            return
+        }
+    }
+    cat.enums.push(EnumDef { name: type_name, values, source_file: file.clone() })
+}
+
+priv fn apply_alter_type(mut cat: Catalog, tokens: Vec<Token>) {
+    // ALTER TYPE [schema.]name ADD VALUE [IF NOT EXISTS] 'val'
+    let pos: u64 = 2u64
+    let .Some(type_name) = parse_object_name(tokens, mut pos) else { return }
+    if pos + 1u64 >= tokens.len() || !tokens[pos].is_kw("ADD") || !tokens[pos + 1u64].is_kw("VALUE") {
+        return
+    }
+    pos += 2u64
+    if pos + 2u64 < tokens.len() && tokens[pos].is_kw("IF") && tokens[pos + 1u64].is_kw("NOT") && tokens[pos + 2u64].is_kw("EXISTS") {
+        pos += 3u64
+    }
+    if pos >= tokens.len() || !(tokens[pos].kind is .StringLit) { return }
+    let val: str = tokens[pos].text.clone()
+    let want: str = ascii_lower(type_name)
+    for i in 0u64..cat.enums.len() {
+        if ascii_lower(cat.enums[i].name) == want {
+            if !cat.enums[i].values.contains(val) {
+                cat.enums[i].values.push(val)
+            }
+            return
+        }
+    }
+}
+
+priv fn apply_create_view(mut cat: Catalog, tokens: Vec<Token>, file: str) {
+    // CREATE [OR REPLACE] [TEMP|TEMPORARY] VIEW [IF NOT EXISTS] [schema.]name [(c1, c2)] AS SELECT ...
+    let pos: u64 = 1u64
+    if pos + 1u64 < tokens.len() && tokens[pos].is_kw("OR") && tokens[pos + 1u64].is_kw("REPLACE") {
+        pos += 2u64
+    }
+    if pos < tokens.len() && (tokens[pos].is_kw("TEMP") || tokens[pos].is_kw("TEMPORARY")) {
+        pos += 1u64
+    }
+    if pos >= tokens.len() || !tokens[pos].is_kw("VIEW") { return }
+    pos += 1u64
+    if pos + 2u64 < tokens.len() && tokens[pos].is_kw("IF") && tokens[pos + 1u64].is_kw("NOT") && tokens[pos + 2u64].is_kw("EXISTS") {
+        pos += 3u64
+    }
+    let .Some(view_name) = parse_object_name(tokens, mut pos) else { return }
+
+    let explicit_cols: Vec<str> = []
+    if pos < tokens.len() && (tokens[pos].kind is .LParen) {
+        let (items, next_pos) = split_paren_items(tokens, pos)
+        for i in 0u64..items.len() {
+            if items[i].len() > 0u64 && items[i][0u64].is_ident_like() {
+                explicit_cols.push(items[i][0u64].text.clone())
+            }
+        }
+        pos = next_pos
+    }
+
+    // Find `AS SELECT ...`
+    while pos < tokens.len() && !tokens[pos].is_kw("AS") && !(tokens[pos].kind is .Eof) {
+        pos += 1u64
+    }
+    if pos < tokens.len() && tokens[pos].is_kw("AS") { pos += 1u64 }
+
+    let columns: Vec<ColumnDef> = infer_view_select_columns(cat, tokens, pos, explicit_cols)
+    let tbl: TableDef = TableDef { name: view_name.clone(), is_view: true, columns, source_file: file.clone() }
+    if cat.find_table_index(view_name) is .Some(idx) {
+        cat.tables[idx] = tbl
+    } else {
+        cat.tables.push(tbl)
+    }
+}
+
+/// Infer view columns from a `SELECT <proj> FROM <table> ...` body against `cat`.
+priv fn infer_view_select_columns(cat: Catalog, tokens: Vec<Token>, start: u64, explicit_cols: Vec<str>) -> Vec<ColumnDef> {
+    let cols: Vec<ColumnDef> = []
+    if start >= tokens.len() || !tokens[start].is_kw("SELECT") {
+        for i in 0u64..explicit_cols.len() {
+            cols.push(ColumnDef { name: explicit_cols[i].clone(), sql_type: "TEXT", nullable: true })
+        }
+        return cols
+    }
+    // Locate top-level FROM to discover source table(s).
+    let depth: u64 = 0u64
+    let from_idx: Option<u64> = .None
+    for i in (start + 1u64)..tokens.len() {
+        if tokens[i].kind is .LParen { depth += 1u64 }
+        else if tokens[i].kind is .RParen { if depth > 0u64 { depth -= 1u64 } }
+        else if depth == 0u64 && tokens[i].is_kw("FROM") {
+            from_idx = .Some(i)
+            break
+        }
+    }
+    let src_tables: Vec<(str, TableDef)> = []
+    if from_idx is .Some(fi) {
+        let j: u64 = fi + 1u64
+        while j < tokens.len() && !(tokens[j].kind is .Eof) {
+            if tokens[j].is_kw("WHERE") || tokens[j].is_kw("GROUP") || tokens[j].is_kw("ORDER") || tokens[j].is_kw("LIMIT") {
+                break
+            }
+            if tokens[j].is_kw("JOIN") || j == fi + 1u64 {
+                if tokens[j].is_kw("JOIN") { j += 1u64 }
+                if parse_object_name(tokens, mut j) is .Some(tname) {
+                    let alias: str = tname.clone()
+                    if j < tokens.len() && tokens[j].is_kw("AS") && j + 1u64 < tokens.len() && tokens[j + 1u64].is_ident_like() {
+                        alias = tokens[j + 1u64].text.clone()
+                        j += 2u64
+                    } else if j < tokens.len() && tokens[j].is_ident_like() && !tokens[j].is_kw("ON") && !tokens[j].is_kw("WHERE") && !tokens[j].is_kw("JOIN") && !tokens[j].is_kw("LEFT") && !tokens[j].is_kw("INNER") && !tokens[j].is_kw("RIGHT") && !tokens[j].is_kw("GROUP") && !tokens[j].is_kw("ORDER") {
+                        alias = tokens[j].text.clone()
+                        j += 1u64
+                    }
+                    if cat.find_table(tname) is .Some(td) {
+                        src_tables.push((alias, td))
+                    }
+                    continue
+                }
+            }
+            j += 1u64
+        }
+    }
+
+    let proj_end: u64 = from_idx ?? (tokens.len() - 1u64)
+    let proj_start: u64 = start + 1u64
+    if proj_start < proj_end && tokens[proj_start].is_kw("DISTINCT") { proj_start += 1u64 }
+
+    // Split projection items by top-level commas.
+    let items: Vec<Vec<Token>> = []
+    let cur: Vec<Token> = []
+    let d: u64 = 0u64
+    for i in proj_start..proj_end {
+        if tokens[i].kind is .LParen { d += 1u64; cur.push(tokens[i].clone()) }
+        else if tokens[i].kind is .RParen { if d > 0u64 { d -= 1u64 }; cur.push(tokens[i].clone()) }
+        else if (tokens[i].kind is .Comma) && d == 0u64 {
+            if cur.len() > 0u64 { items.push(cur); cur = [] }
+        } else {
+            cur.push(tokens[i].clone())
+        }
+    }
+    if cur.len() > 0u64 { items.push(cur) }
+
+    for i in 0u64..items.len() {
+        let it: Vec<Token> = items[i]
+        if it.len() == 1u64 && (it[0u64].kind is .Star) {
+            for t in 0u64..src_tables.len() {
+                for c in 0u64..src_tables[t].1.columns.len() {
+                    cols.push(src_tables[t].1.columns[c].clone())
+                }
+            }
+            continue
+        }
+        // Determine alias and base column lookup.
+        let alias_name: str = ""
+        let expr_len: u64 = it.len()
+        if expr_len >= 3u64 && it[expr_len - 2u64].is_kw("AS") && it[expr_len - 1u64].is_ident_like() {
+            alias_name = it[expr_len - 1u64].text.clone()
+            expr_len -= 2u64
+        }
+        if expr_len == 1u64 && it[0u64].is_ident_like() {
+            let cname: str = it[0u64].text.clone()
+            let found: Option<ColumnDef> = .None
+            for t in 0u64..src_tables.len() {
+                if src_tables[t].1.find_column(cname) is .Some(cd) {
+                    found = .Some(cd)
+                    break
+                }
+            }
+            let out_name: str = if alias_name.len() > 0u64 { alias_name } else { cname }
+            if found is .Some(cd) {
+                cols.push(ColumnDef { name: out_name, sql_type: cd.sql_type, nullable: cd.nullable })
+            } else {
+                cols.push(ColumnDef { name: out_name, sql_type: "TEXT", nullable: true })
+            }
+        } else if expr_len == 3u64 && it[0u64].is_ident_like() && (it[1u64].kind is .Dot) && it[2u64].is_ident_like() {
+            let qual: str = ascii_lower(it[0u64].text)
+            let cname: str = it[2u64].text.clone()
+            let found: Option<ColumnDef> = .None
+            for t in 0u64..src_tables.len() {
+                if ascii_lower(src_tables[t].0) == qual || ascii_lower(src_tables[t].1.name) == qual {
+                    if src_tables[t].1.find_column(cname) is .Some(cd) {
+                        found = .Some(cd)
+                        break
+                    }
+                }
+            }
+            let out_name: str = if alias_name.len() > 0u64 { alias_name } else { cname }
+            if found is .Some(cd) {
+                cols.push(ColumnDef { name: out_name, sql_type: cd.sql_type, nullable: cd.nullable })
+            } else {
+                cols.push(ColumnDef { name: out_name, sql_type: "TEXT", nullable: true })
+            }
+        } else {
+            let out_name: str = if alias_name.len() > 0u64 { alias_name } else { "col_${i + 1u64}" }
+            let is_count: bool = it.len() > 0u64 && it[0u64].is_kw("COUNT")
+            let sql_t: str = if is_count { "BIGINT" } else { "TEXT" }
+            let is_null: bool = !is_count
+            cols.push(ColumnDef { name: out_name, sql_type: sql_t, nullable: is_null })
+        }
+    }
+
+    if explicit_cols.len() == cols.len() {
+        for i in 0u64..explicit_cols.len() {
+            cols[i].name = explicit_cols[i].clone()
+        }
+    }
+    cols
+}
+
+priv fn apply_alter_table(mut cat: Catalog, tokens: Vec<Token>) {
+    let pos: u64 = 2u64 // after ALTER TABLE
+    if pos + 1u64 < tokens.len() && tokens[pos].is_kw("IF") && tokens[pos + 1u64].is_kw("EXISTS") {
+        pos += 2u64
+    }
+    let .Some(table_name) = parse_object_name(tokens, mut pos) else { return }
+    let .Some(tbl_idx) = cat.find_table_index(table_name) else { return }
+
+    // Split multiple comma-separated ALTER actions at top-level depth.
+    let actions: Vec<Vec<Token>> = []
+    let cur: Vec<Token> = []
+    let depth: u64 = 0u64
+    while pos < tokens.len() && !(tokens[pos].kind is .Eof) {
+        if tokens[pos].kind is .LParen { depth += 1u64; cur.push(tokens[pos].clone()) }
+        else if tokens[pos].kind is .RParen { if depth > 0u64 { depth -= 1u64 }; cur.push(tokens[pos].clone()) }
+        else if (tokens[pos].kind is .Comma) && depth == 0u64 {
+            if cur.len() > 0u64 { actions.push(cur); cur = [] }
+        } else {
+            cur.push(tokens[pos].clone())
+        }
+        pos += 1u64
+    }
+    if cur.len() > 0u64 { actions.push(cur) }
+
+    for a in 0u64..actions.len() {
+        let act: Vec<Token> = actions[a]
+        if act.len() == 0u64 { continue }
+        if act[0u64].is_kw("ADD") {
+            let p: u64 = 1u64
+            if p < act.len() && act[p].is_kw("COLUMN") { p += 1u64 }
+            if p + 2u64 < act.len() && act[p].is_kw("IF") && act[p + 1u64].is_kw("NOT") && act[p + 2u64].is_kw("EXISTS") {
+                p += 3u64
+            }
+            if p < act.len() && !is_table_constraint_start(act[p]) {
+                let col_slice: Vec<Token> = act.slice(p, act.len())
+                if parse_column_def(col_slice) is .Some(col) {
+                    // Replace if column already exists, else append.
+                    let want: str = ascii_lower(col.name)
+                    let replaced: bool = for j in 0u64..cat.tables[tbl_idx].columns.len() {
+                        if ascii_lower(cat.tables[tbl_idx].columns[j].name) == want {
+                            cat.tables[tbl_idx].columns[j] = col.clone()
+                            break true
+                        }
+                    } else { false }
+                    if !replaced {
+                        cat.tables[tbl_idx].columns.push(col)
+                    }
+                }
+            }
+        } else if act[0u64].is_kw("DROP") {
+            let p: u64 = 1u64
+            if p < act.len() && act[p].is_kw("COLUMN") { p += 1u64 }
+            if p + 1u64 < act.len() && act[p].is_kw("IF") && act[p + 1u64].is_kw("EXISTS") {
+                p += 2u64
+            }
+            if p < act.len() && act[p].is_ident_like() && !act[p].is_kw("CONSTRAINT") && !act[p].is_kw("PRIMARY") && !act[p].is_kw("INDEX") {
+                let drop_name: str = ascii_lower(act[p].text)
+                let kept: Vec<ColumnDef> = []
+                for j in 0u64..cat.tables[tbl_idx].columns.len() {
+                    if ascii_lower(cat.tables[tbl_idx].columns[j].name) != drop_name {
+                        kept.push(cat.tables[tbl_idx].columns[j].clone())
+                    }
+                }
+                cat.tables[tbl_idx].columns = kept
+            }
+        } else if act[0u64].is_kw("RENAME") {
+            if act.len() >= 3u64 && act[1u64].is_kw("TO") && act[2u64].is_ident_like() {
+                let p: u64 = 2u64
+                if parse_object_name(act, mut p) is .Some(new_name) {
+                    cat.tables[tbl_idx].name = new_name
+                }
+            } else {
+                let p: u64 = 1u64
+                if p < act.len() && act[p].is_kw("COLUMN") { p += 1u64 }
+                if p + 2u64 < act.len() && act[p].is_ident_like() && act[p + 1u64].is_kw("TO") && act[p + 2u64].is_ident_like() {
+                    let old_c: str = ascii_lower(act[p].text)
+                    let new_c: str = act[p + 2u64].text.clone()
+                    for j in 0u64..cat.tables[tbl_idx].columns.len() {
+                        if ascii_lower(cat.tables[tbl_idx].columns[j].name) == old_c {
+                            cat.tables[tbl_idx].columns[j].name = new_c
+                            break
+                        }
+                    }
+                }
+            }
+        } else if act[0u64].is_kw("ALTER") {
+            let p: u64 = 1u64
+            if p < act.len() && act[p].is_kw("COLUMN") { p += 1u64 }
+            if p < act.len() && act[p].is_ident_like() {
+                let cname: str = ascii_lower(act[p].text)
+                p += 1u64
+                for j in 0u64..cat.tables[tbl_idx].columns.len() {
+                    if ascii_lower(cat.tables[tbl_idx].columns[j].name) == cname {
+                        if p + 2u64 < act.len() && act[p].is_kw("SET") && act[p + 1u64].is_kw("NOT") && act[p + 2u64].is_kw("NULL") {
+                            cat.tables[tbl_idx].columns[j].nullable = false
+                        } else if p + 2u64 < act.len() && act[p].is_kw("DROP") && act[p + 1u64].is_kw("NOT") && act[p + 2u64].is_kw("NULL") {
+                            cat.tables[tbl_idx].columns[j].nullable = true
+                        } else if p < act.len() && act[p].is_kw("TYPE") {
+                            p += 1u64
+                            cat.tables[tbl_idx].columns[j].sql_type = parse_sql_type_tokens(act, mut p)
+                        } else if p + 2u64 < act.len() && act[p].is_kw("SET") && act[p + 1u64].is_kw("DATA") && act[p + 2u64].is_kw("TYPE") {
+                            p += 3u64
+                            cat.tables[tbl_idx].columns[j].sql_type = parse_sql_type_tokens(act, mut p)
+                        }
+                        break
+                    }
+                }
+            }
+        } else if act[0u64].is_kw("MODIFY") {
+            // MySQL `ALTER TABLE t MODIFY [COLUMN] col_def`
+            let p: u64 = 1u64
+            if p < act.len() && act[p].is_kw("COLUMN") { p += 1u64 }
+            if p < act.len() {
+                let col_slice: Vec<Token> = act.slice(p, act.len())
+                if parse_column_def(col_slice) is .Some(col) {
+                    let want: str = ascii_lower(col.name)
+                    for j in 0u64..cat.tables[tbl_idx].columns.len() {
+                        if ascii_lower(cat.tables[tbl_idx].columns[j].name) == want {
+                            cat.tables[tbl_idx].columns[j] = col
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn apply_drop_table(mut cat: Catalog, tokens: Vec<Token>) {
+    let pos: u64 = 2u64 // after DROP TABLE / DROP VIEW
+    if pos + 1u64 < tokens.len() && tokens[pos].is_kw("IF") && tokens[pos + 1u64].is_kw("EXISTS") {
+        pos += 2u64
+    }
+    while pos < tokens.len() && !(tokens[pos].kind is .Eof) {
+        if tokens[pos].is_kw("CASCADE") || tokens[pos].is_kw("RESTRICT") { break }
+        if parse_object_name(tokens, mut pos) is .Some(tname) {
+            let want: str = ascii_lower(tname)
+            let kept: Vec<TableDef> = []
+            for j in 0u64..cat.tables.len() {
+                if ascii_lower(cat.tables[j].name) != want {
+                    kept.push(cat.tables[j].clone())
+                }
+            }
+            cat.tables = kept
+        }
+        if pos < tokens.len() && (tokens[pos].kind is .Comma) {
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn apply_drop_type(mut cat: Catalog, tokens: Vec<Token>) {
+    let pos: u64 = 2u64
+    if pos + 1u64 < tokens.len() && tokens[pos].is_kw("IF") && tokens[pos + 1u64].is_kw("EXISTS") {
+        pos += 2u64
+    }
+    if parse_object_name(tokens, mut pos) is .Some(tname) {
+        let want: str = ascii_lower(tname)
+        let kept: Vec<EnumDef> = []
+        for j in 0u64..cat.enums.len() {
+            if ascii_lower(cat.enums[j].name) != want {
+                kept.push(cat.enums[j].clone())
+            }
+        }
+        cat.enums = kept
+    }
+}
+
+/// Apply all DDL statements in one SQL schema/migration file to `cat`.
+/// Automatically strips migration Down sections (`-- +tofu Down`, `-- +goose Down`, `-- migrate:down`).
+pub fn apply_schema_file(engine: Engine, mut cat: Catalog, file: str, source: str) -> Vec<Diagnostic> {
+    let diags: Vec<Diagnostic> = []
+    let cleaned: str = strip_migration_down(source)
+    let tokens: Vec<Token> = lex_sql(engine, cleaned)
+    let stmts: Vec<Vec<Token>> = split_token_statements(tokens)
+
+    for i in 0u64..stmts.len() {
+        let st: Vec<Token> = stmts[i]
+        if st.len() < 2u64 { continue }
+        if st[0u64].is_kw("CREATE") {
+            if st[1u64].is_kw("TABLE") || st[1u64].is_kw("TEMP") || st[1u64].is_kw("TEMPORARY") || st[1u64].is_kw("UNLOGGED") {
+                // Check if this is CREATE [TEMP] VIEW vs CREATE [TEMP] TABLE
+                let is_view: bool = false
+                for k in 1u64..st.len() {
+                    if st[k].is_kw("VIEW") { is_view = true; break }
+                    if st[k].is_kw("TABLE") { break }
+                }
+                if is_view {
+                    apply_create_view(mut cat, st, file)
+                } else {
+                    apply_create_table(mut cat, st, file, mut diags)
+                }
+            } else if st[1u64].is_kw("TYPE") {
+                apply_create_type(mut cat, st, file)
+            } else if st[1u64].is_kw("VIEW") || (st[1u64].is_kw("OR") && st.len() > 2u64 && st[2u64].is_kw("REPLACE")) {
+                apply_create_view(mut cat, st, file)
+            }
+        } else if st[0u64].is_kw("ALTER") {
+            if st[1u64].is_kw("TABLE") {
+                apply_alter_table(mut cat, st)
+            } else if st[1u64].is_kw("TYPE") {
+                apply_alter_type(mut cat, st)
+            }
+        } else if st[0u64].is_kw("DROP") {
+            if st[1u64].is_kw("TABLE") || st[1u64].is_kw("VIEW") {
+                apply_drop_table(mut cat, st)
+            } else if st[1u64].is_kw("TYPE") {
+                apply_drop_type(mut cat, st)
+            }
+        }
+    }
+    diags
+}
+
+/// Format a resolved schema catalog in human-readable form for `bsqlc schema`.
+pub fn format_catalog_human(cat: Catalog, pkg: SqlPackageConfig) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let enum_names: Vec<str> = cat.enum_names()
+    b.push_str("engine: ${pkg.engine.canonical_name()}\n")
+    b.push_str("namespace: ${pkg.namespace_name}\n")
+    b.push_str("out: ${pkg.out}\n")
+    if cat.enums.len() > 0u64 {
+        b.push_str("\nenums (${cat.enums.len()}):\n")
+        for i in 0u64..cat.enums.len() {
+            let e: EnumDef = cat.enums[i]
+            let vals: str = std.text.join(e.values, ", ")
+            b.push_str("  ${e.name} -> ${to_pascal_case(e.name)} [${vals}] (${e.source_file})\n")
+        }
+    }
+    b.push_str("\ntables (${cat.tables.len()}):\n")
+    for i in 0u64..cat.tables.len() {
+        let t: TableDef = cat.tables[i]
+        let kind: str = if t.is_view { "view" } else { "table" }
+        let model: str = to_pascal_case(singularize(t.name))
+        b.push_str("  ${kind} ${t.name} -> struct ${model} (${t.source_file})\n")
+        for j in 0u64..t.columns.len() {
+            let c: ColumnDef = t.columns[j]
+            let bt: BloodType = map_sql_type(pkg.engine, c.sql_type, c.nullable, enum_names, pkg.overrides, t.name, c.name)
+            let pk_tag: str = if c.is_primary_key { " PK" } else { "" }
+            let null_tag: str = if c.nullable { " NULL" } else { " NOT NULL" }
+            b.push_str("    ${c.name}: ${c.sql_type}${null_tag}${pk_tag} -> ${bt.render()}\n")
+        }
+    }
+    b.to_str() ?? ""
+}

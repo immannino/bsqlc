@@ -1,0 +1,315 @@
+/// Deterministic `bsqlc.manifest` serialization, atomic emission, `--prune`, and `check`.
+namespace bsqlc;
+
+pub const MANIFEST_FILE: str = "bsqlc.manifest"
+pub const MANIFEST_HEADER: str = "bsqlc-manifest v1"
+
+/// One entry in `bsqlc.manifest`.
+@derive(Eq, Show)
+pub struct ManifestEntry {
+    pub output_sha256: str,
+    pub source_sha256: str,
+    pub output_path: str,
+    pub sources_csv: str,
+}
+
+/// Summary returned by `write_package_outputs`.
+@derive(Eq, Show)
+pub struct WriteSummary {
+    pub written: Vec<str>,
+    pub unchanged: Vec<str>,
+    pub pruned: Vec<str>,
+}
+
+/// Failure during manifest parsing or file I/O.
+@derive(Eq, Show)
+pub struct ManifestError {
+    pub message: str,
+}
+
+priv fn man_err(msg: str) -> ManifestError {
+    ManifestError { message: msg.clone() }
+}
+
+/// Check that `s` is a valid 64-character lowercase SHA-256 hex digest.
+pub fn is_sha256_hex(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    for i in 0u64..64u64 {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn output_path_safe(path: str) -> bool {
+    let lower: str = ascii_lower(path)
+    is_safe_rel_path(path)
+        && lower != MANIFEST_FILE
+        && !lower.starts_with("${MANIFEST_FILE}/")
+        && lower.ends_with(".gen.blood")
+}
+
+/// Build the deterministic `bsqlc.manifest` file text for `generated`.
+pub fn render_manifest(generated: Vec<GeneratedFile>) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(MANIFEST_HEADER)
+    b.push_byte('\n')
+    for i in 0u64..generated.len() {
+        let g: GeneratedFile = generated[i]
+        let out_sha: str = sha256_hex_str(g.content)
+        let src_csv: str = std.text.join(g.source_paths, ",")
+        b.push_str(out_sha)
+        b.push_byte('\t')
+        b.push_str(g.source_sha256)
+        b.push_byte('\t')
+        b.push_str(g.output_path)
+        b.push_byte('\t')
+        b.push_str(src_csv)
+        b.push_byte('\n')
+    }
+    b.to_str() ?? ""
+}
+
+priv fn find_tab(s: str, from: u64) -> Option<u64> {
+    for i in from..s.len() {
+        if s.byte(i) == '\t' { return .Some(i) }
+    }
+    .None
+}
+
+/// Parse and strictly validate an existing `bsqlc.manifest` file.
+pub fn parse_manifest(text: str) -> Vec<ManifestEntry> fails { ManifestError } {
+    let entries: Vec<ManifestEntry> = []
+    let seen_outputs: Set<str> = Set.new<str>()
+    let lines: Vec<str> = text.lines()
+    if lines.len() == 0u64 {
+        fail man_err("bsqlc: existing ${MANIFEST_FILE} is empty; refusing to overwrite")
+    }
+    if lines[0u64] != MANIFEST_HEADER {
+        fail man_err("bsqlc: existing ${MANIFEST_FILE} has unrecognized header '${lines[0u64]}'")
+    }
+    for i in 1u64..lines.len() {
+        let line: str = lines[i]
+        if line.len() == 0u64 { continue }
+        let .Some(t1) = find_tab(line, 0u64) else {
+            fail man_err("bsqlc: malformed ${MANIFEST_FILE} at line ${i + 1u64}")
+        }
+        let .Some(t2) = find_tab(line, t1 + 1u64) else {
+            fail man_err("bsqlc: malformed ${MANIFEST_FILE} at line ${i + 1u64}")
+        }
+        let .Some(t3) = find_tab(line, t2 + 1u64) else {
+            fail man_err("bsqlc: malformed ${MANIFEST_FILE} at line ${i + 1u64}")
+        }
+        if find_tab(line, t3 + 1u64) is .Some(_) {
+            fail man_err("bsqlc: malformed ${MANIFEST_FILE} at line ${i + 1u64} (too many columns)")
+        }
+        let out_sha: str = line[0u64..t1].clone()
+        let src_sha: str = line[t1 + 1u64..t2].clone()
+        let out_path: str = line[t2 + 1u64..t3].clone()
+        let src_csv: str = line[t3 + 1u64..line.len()].clone()
+        if !is_sha256_hex(out_sha) || !is_sha256_hex(src_sha) || !output_path_safe(out_path) {
+            fail man_err("bsqlc: malformed ${MANIFEST_FILE} entry at line ${i + 1u64}")
+        }
+        let lower_out: str = ascii_lower(out_path)
+        if seen_outputs.contains(lower_out) {
+            fail man_err("bsqlc: duplicate output '${out_path}' in ${MANIFEST_FILE}")
+        }
+        let _ = seen_outputs.insert(lower_out)
+        entries.push(ManifestEntry {
+            output_sha256: out_sha,
+            source_sha256: src_sha,
+            output_path: out_path,
+            sources_csv: src_csv,
+        })
+    }
+    entries
+}
+
+priv fn fs_join(base: str, child: str) -> str {
+    if base.len() == 0u64 || base == "." { child.clone() } else { std.path.join(base, child) }
+}
+
+priv fn read_optional_file(path: str) -> Option<str> needs { std.sys.Fs } fails { ManifestError } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                .None
+            } else {
+                fail man_err("bsqlc: cannot read '${path}': ${kind}")
+            }
+        },
+        std.Malformed { .. } => fail man_err("bsqlc: '${path}' is not valid UTF-8"),
+    }
+}
+
+priv fn ensure_dir(path: str) needs { std.sys.Fs } fails { ManifestError } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail man_err("bsqlc: cannot create directory '${path}': ${kind}"),
+    }
+}
+
+priv fn write_atomic_str(path: str, content: str) needs { std.sys.Fs } fails { ManifestError } {
+    let bytes: [u8] = content
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail man_err("bsqlc: cannot write '${path}': ${kind}"),
+    }
+}
+
+priv fn check_no_symlink(path: str) needs { std.sys.Fs } fails { ManifestError } {
+    let maybe_st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                .None
+            } else {
+                fail man_err("bsqlc: cannot stat '${path}': ${kind}")
+            }
+        },
+    }
+    if maybe_st is .Some(st) && (st.kind is std.sys.FileKind.Symlink) {
+        fail man_err("bsqlc: refusing to operate on symbolic link '${path}'")
+    }
+}
+
+/// Atomically write all generated files and `bsqlc.manifest` into `out_dir`.
+/// When `prune` is true, deletes orphan `.gen.blood` files listed in the previous manifest
+/// that are no longer part of `generated`.
+pub fn write_package_outputs(
+    out_dir: str,
+    generated: Vec<GeneratedFile>,
+    prune: bool,
+) -> WriteSummary needs { std.sys.Fs } fails { ManifestError } {
+    for i in 0u64..generated.len() {
+        if !output_path_safe(generated[i].output_path) {
+            fail man_err("bsqlc: unsafe generated output path '${generated[i].output_path}'")
+        }
+    }
+    check_no_symlink(out_dir)?
+    ensure_dir(out_dir)?
+
+    let manifest_path: str = fs_join(out_dir, MANIFEST_FILE)
+    check_no_symlink(manifest_path)?
+    let prev_entries: Vec<ManifestEntry> = if read_optional_file(manifest_path)? is .Some(prev_text) {
+        parse_manifest(prev_text)?
+    } else {
+        []
+    }
+
+    let new_outputs: Set<str> = Set.new<str>()
+    let written: Vec<str> = []
+    let unchanged: Vec<str> = []
+    let pruned: Vec<str> = []
+
+    for i in 0u64..generated.len() {
+        let g: GeneratedFile = generated[i]
+        let _ = new_outputs.insert(g.output_path.clone())
+        let full: str = fs_join(out_dir, g.output_path)
+        check_no_symlink(full)?
+        let same: bool = if read_optional_file(full)? is .Some(existing) {
+            existing == g.content
+        } else {
+            false
+        }
+        if same {
+            unchanged.push(full)
+        } else {
+            write_atomic_str(full, g.content)?
+            written.push(full)
+        }
+    }
+
+    // Prune verified manifest-owned orphans only.
+    if prune {
+        for i in 0u64..prev_entries.len() {
+            let old_out: str = prev_entries[i].output_path
+            if !new_outputs.contains(old_out) && output_path_safe(old_out) {
+                let full: str = fs_join(out_dir, old_out)
+                check_no_symlink(full)?
+                try {
+                    let st: std.sys.Stat = std.sys.Fs.lstat(full)?
+                    if st.kind is std.sys.FileKind.File {
+                        std.sys.Fs.remove(full)?
+                        pruned.push(full)
+                    }
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        if !(kind is std.sys.IoKind.NotFound) {
+                            fail man_err("bsqlc: cannot prune '${full}': ${kind}")
+                        }
+                    },
+                }
+            }
+        }
+    }
+
+    let expected_manifest: str = render_manifest(generated)
+    let man_same: bool = if read_optional_file(manifest_path)? is .Some(cur_m) {
+        cur_m == expected_manifest
+    } else {
+        false
+    }
+    if !man_same {
+        write_atomic_str(manifest_path, expected_manifest)?
+    }
+
+    WriteSummary { written, unchanged, pruned }
+}
+
+/// Verify that `out_dir` matches `generated` and `bsqlc.manifest` byte-for-byte.
+/// Returns a list of drift/missing/stale descriptions (empty means clean).
+pub fn check_package_outputs(
+    out_dir: str,
+    generated: Vec<GeneratedFile>,
+) -> Vec<str> needs { std.sys.Fs } fails { ManifestError } {
+    let issues: Vec<str> = []
+    let manifest_path: str = fs_join(out_dir, MANIFEST_FILE)
+    let expected_manifest: str = render_manifest(generated)
+
+    let maybe_manifest: Option<str> = read_optional_file(manifest_path)?
+    let prev_entries: Vec<ManifestEntry> = match maybe_manifest {
+        .None => {
+            issues.push("missing manifest: ${manifest_path}")
+            []
+        },
+        .Some(cur_text) => {
+            let parsed: Vec<ManifestEntry> = parse_manifest(cur_text)?
+            if cur_text != expected_manifest {
+                issues.push("manifest out of date: ${manifest_path}")
+            }
+            parsed
+        },
+    }
+
+    let expected_set: Set<str> = Set.new<str>()
+    for i in 0u64..generated.len() {
+        let g: GeneratedFile = generated[i]
+        let _ = expected_set.insert(g.output_path.clone())
+        let full: str = fs_join(out_dir, g.output_path)
+        match read_optional_file(full)? {
+            .None => issues.push("missing generated file: ${full}"),
+            .Some(actual) => {
+                if actual != g.content {
+                    issues.push("drifted generated file: ${full}")
+                }
+            },
+        }
+    }
+
+    for i in 0u64..prev_entries.len() {
+        let old_out: str = prev_entries[i].output_path
+        if !expected_set.contains(old_out) {
+            let full: str = fs_join(out_dir, old_out)
+            issues.push("stale manifest-owned file (run 'bsqlc generate --prune'): ${full}")
+        }
+    }
+
+    issues
+}

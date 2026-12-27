@@ -1,0 +1,4 @@
+.blood/
+target/
+*.bak
+.DS_Store

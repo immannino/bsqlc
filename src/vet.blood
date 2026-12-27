@@ -1,0 +1,218 @@
+/// Static SQL reliability linter (`bsqlc vet`).
+namespace bsqlc;
+
+/// Run all static reliability and dialect checks on analyzed queries in `pkg`.
+pub fn vet_queries(pkg: SqlPackageConfig, queries: Vec<AnalyzedQuery>) -> Vec<Diagnostic> {
+    let diags: Vec<Diagnostic> = []
+    let seen_names: Map<str, str> = Map.new<str, str>()
+    let seen_fn_names: Map<str, str> = Map.new<str, str>()
+
+    for i in 0u64..queries.len() {
+        let q: AnalyzedQuery = queries[i]
+
+        // 1. Duplicate query names (both original and snake_case Blood fn name).
+        let lower_name: str = ascii_lower(q.name)
+        if seen_names.lookup(lower_name) is .Some(first_file) {
+            diags.push(Diagnostic {
+                severity: .Error,
+                code: "duplicate_query_name",
+                file: q.file.clone(),
+                line: q.line,
+                query_name: q.name.clone(),
+                message: "duplicate query name '${q.name}' (first defined in ${first_file})",
+            })
+        } else {
+            seen_names.insert(lower_name.clone(), q.file.clone())
+        }
+        if seen_fn_names.lookup(q.fn_name) is .Some(first_q) {
+            if ascii_lower(first_q) != lower_name {
+                diags.push(Diagnostic {
+                    severity: .Error,
+                    code: "duplicate_fn_name",
+                    file: q.file.clone(),
+                    line: q.line,
+                    query_name: q.name.clone(),
+                    message: "query '${q.name}' collides with '${first_q}' on generated function name '${q.fn_name}'",
+                })
+            }
+        } else {
+            seen_fn_names.insert(q.fn_name.clone(), q.name.clone())
+        }
+
+        // 2. Forbid `SELECT *` when configured.
+        if pkg.forbid_select_star && q.flags.used_select_star {
+            diags.push(Diagnostic {
+                severity: .Error,
+                code: "forbid_select_star",
+                file: q.file.clone(),
+                line: q.line,
+                query_name: q.name.clone(),
+                message: "SELECT * is forbidden by config (forbid_select_star = true); list explicit columns",
+            })
+        }
+
+        // 3. Require WHERE on UPDATE/DELETE mutations.
+        if ((q.flags.stmt_kind is .Update) || (q.flags.stmt_kind is .Delete)) && !q.flags.has_where {
+            let sev: Severity = if pkg.require_where_on_mutation { .Error } else { .Warning }
+            diags.push(Diagnostic {
+                severity: sev,
+                code: "mutation_without_where",
+                file: q.file.clone(),
+                line: q.line,
+                query_name: q.name.clone(),
+                message: "UPDATE/DELETE without a WHERE clause affects every row",
+            })
+        }
+
+        // 4. Strict ORDER BY for :many or LIMIT queries when configured.
+        if pkg.strict_order_by && (q.flags.stmt_kind is .Select)
+            && ((q.cmd is .Many) || q.flags.has_limit) && !q.flags.has_order_by {
+            diags.push(Diagnostic {
+                severity: .Error,
+                code: "missing_order_by",
+                file: q.file.clone(),
+                line: q.line,
+                query_name: q.name.clone(),
+                message: "query uses :many or LIMIT without ORDER BY (strict_order_by = true)",
+            })
+        }
+
+        // 5. Command vs statement consistency checks.
+        if q.cmd.is_returning() && !q.flags.has_returning {
+            diags.push(Diagnostic {
+                severity: .Error,
+                code: "missing_returning",
+                file: q.file.clone(),
+                line: q.line,
+                query_name: q.name.clone(),
+                message: "query annotated ${q.cmd.as_str()} must include a RETURNING clause",
+            })
+        }
+        if ((q.cmd is .One) || (q.cmd is .Opt) || (q.cmd is .Many))
+            && ((q.flags.stmt_kind is .Insert) || (q.flags.stmt_kind is .Update) || (q.flags.stmt_kind is .Delete))
+            && !q.flags.has_returning {
+            diags.push(Diagnostic {
+                severity: .Error,
+                code: "dml_without_returning",
+                file: q.file.clone(),
+                line: q.line,
+                query_name: q.name.clone(),
+                message: "DML statement annotated ${q.cmd.as_str()} has no RETURNING clause (use :exec, :execrows, or add RETURNING)",
+            })
+        }
+        if ((q.cmd is .Exec) || (q.cmd is .ExecRows)) && (q.flags.stmt_kind is .Select) {
+            diags.push(Diagnostic {
+                severity: .Warning,
+                code: "select_with_exec",
+                file: q.file.clone(),
+                line: q.line,
+                query_name: q.name.clone(),
+                message: "SELECT query annotated ${q.cmd.as_str()} discards returned rows",
+            })
+        }
+
+        // 6. Positional parameter numbering validation (`$0` or gaps like `$1, $3`).
+        if q.flags.has_invalid_zero_param {
+            diags.push(Diagnostic {
+                severity: .Error,
+                code: "invalid_param_index",
+                file: q.file.clone(),
+                line: q.line,
+                query_name: q.name.clone(),
+                message: "positional parameters are 1-indexed; $$0 / ?0 is invalid",
+            })
+        }
+        if q.flags.max_pos_param > 0u64 {
+            let present: Set<u64> = Set.new<u64>()
+            for p in 0u64..q.params.len() {
+                if q.params[p].pos_num > 0u64 {
+                    let _ = present.insert(q.params[p].pos_num)
+                }
+            }
+            for expected in 1u64..=q.flags.max_pos_param {
+                if !present.contains(expected) {
+                    diags.push(Diagnostic {
+                        severity: .Error,
+                        code: "param_gap",
+                        file: q.file.clone(),
+                        line: q.line,
+                        query_name: q.name.clone(),
+                        message: "positional parameter #${expected} is missing (highest used is #${q.flags.max_pos_param})",
+                    })
+                }
+            }
+        }
+
+        // 7. Duplicate output column names on multi-column row queries.
+        if q.cmd.returns_rows() && q.columns.len() > 1u64 {
+            let col_seen: Set<str> = Set.new<str>()
+            for c in 0u64..q.columns.len() {
+                let cname: str = ascii_lower(q.columns[c].sql_name)
+                if col_seen.contains(cname) {
+                    diags.push(Diagnostic {
+                        severity: .Error,
+                        code: "duplicate_result_column",
+                        file: q.file.clone(),
+                        line: q.line,
+                        query_name: q.name.clone(),
+                        message: "duplicate result column '${q.columns[c].sql_name}'; add an explicit AS alias",
+                    })
+                } else {
+                    let _ = col_seen.insert(cname)
+                }
+            }
+        }
+
+        // 8. Dialect mismatch checks.
+        if (pkg.engine is .Mysql) && q.flags.used_dollar_param {
+            diags.push(Diagnostic {
+                severity: .Error,
+                code: "dialect_placeholder",
+                file: q.file.clone(),
+                line: q.line,
+                query_name: q.name.clone(),
+                message: "PostgreSQL-style $$N placeholder used with mysql engine (use ? or sqlc.arg)",
+            })
+        }
+        if (pkg.engine is .Mysql) && q.flags.has_returning {
+            diags.push(Diagnostic {
+                severity: .Warning,
+                code: "dialect_returning",
+                file: q.file.clone(),
+                line: q.line,
+                query_name: q.name.clone(),
+                message: "RETURNING is not supported by standard MySQL (only MariaDB/PostgreSQL/SQLite)",
+            })
+        }
+        if !(pkg.engine is .Postgresql) && q.flags.used_double_colon {
+            diags.push(Diagnostic {
+                severity: .Warning,
+                code: "dialect_cast",
+                file: q.file.clone(),
+                line: q.line,
+                query_name: q.name.clone(),
+                message: "PostgreSQL '::' cast syntax used with ${pkg.engine.canonical_name()} engine (prefer CAST(... AS ...))",
+            })
+        }
+        if !(pkg.engine is .Postgresql) && q.flags.used_ilike {
+            diags.push(Diagnostic {
+                severity: .Warning,
+                code: "dialect_ilike",
+                file: q.file.clone(),
+                line: q.line,
+                query_name: q.name.clone(),
+                message: "ILIKE is PostgreSQL-specific and not portable to ${pkg.engine.canonical_name()}",
+            })
+        }
+    }
+
+    diags
+}
+
+/// Return true if any diagnostic has `Severity.Error`.
+pub fn has_error_diagnostics(diags: Vec<Diagnostic>) -> bool {
+    for i in 0u64..diags.len() {
+        if diags[i].severity is .Error { return true }
+    }
+    false
+}

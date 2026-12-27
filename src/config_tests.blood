@@ -1,0 +1,129 @@
+/// Tests for `bsqlc.toml` strict parsing and validation.
+namespace bsqlc;
+
+test "config_parses_full_bsqlc_toml" {
+    let raw: str = """
+version = "1"
+
+[[overrides]]
+db_type = "uuid"
+blood_type = "str"
+
+[[sql]]
+engine = "postgresql"
+schema = ["migrations/"]
+queries = ["queries/users.sql", "queries/posts.sql"]
+out = "src/db"
+namespace = "myapp.db"
+emit_json_tags = true
+emit_eq_show = true
+emit_service = true
+params_struct_threshold = 4
+strict_order_by = true
+forbid_select_star = true
+require_where_on_mutation = true
+
+[[sql.overrides]]
+column = "users.meta"
+blood_type = "str"
+nullable = false
+"""
+    let cfg: Config = parse_config(raw)?
+    assert cfg.version == "1"
+    assert cfg.packages.len() == 1u64
+    let pkg: SqlPackageConfig = cfg.packages[0u64]
+    assert pkg.engine is .Postgresql
+    assert pkg.schema.len() == 1u64
+    assert pkg.schema[0u64] == "migrations"
+    assert pkg.queries.len() == 2u64
+    assert pkg.out == "src/db"
+    assert pkg.namespace_name == "myapp.db"
+    assert pkg.params_struct_threshold == 4u64
+    assert pkg.strict_order_by
+    assert pkg.forbid_select_star
+    assert pkg.require_where_on_mutation
+    assert pkg.overrides.len() == 2u64
+    assert pkg.overrides[0u64].column == .Some("users.meta")
+    assert pkg.overrides[1u64].db_type == .Some("uuid")
+}
+
+test "config_accepts_single_sql_table_and_defaults" {
+    let raw: str = """
+version = "1"
+
+[sql]
+engine = "sqlite"
+schema = "schema.sql"
+queries = "queries/"
+out = "src/store"
+"""
+    let cfg: Config = parse_config(raw)?
+    assert cfg.packages.len() == 1u64
+    let pkg: SqlPackageConfig = cfg.packages[0u64]
+    assert pkg.engine is .Sqlite
+    assert pkg.namespace_name == "store"
+    assert pkg.emit_json_tags
+    assert pkg.emit_eq_show
+    assert pkg.emit_service
+    assert pkg.params_struct_threshold == 3u64
+    assert pkg.require_where_on_mutation
+    assert !pkg.strict_order_by
+    assert !pkg.forbid_select_star
+}
+
+test "config_rejects_unknown_keys_and_bad_values" {
+    // Unknown top-level key
+    let r1: Result<Config, ConfigError> = try parse_config("version = \"1\"\nextra = true\n[[sql]]\nengine = \"sqlite\"\nschema = \"a.sql\"\nqueries = \"q.sql\"\nout = \"out\"\n")
+    assert r1.is_err()
+
+    // Unknown package key
+    let r2: Result<Config, ConfigError> = try parse_config("version = \"1\"\n[[sql]]\nengine = \"sqlite\"\nschema = \"a.sql\"\nqueries = \"q.sql\"\nout = \"out\"\nbogus = 1\n")
+    assert r2.is_err()
+
+    // Unsupported version
+    let r3: Result<Config, ConfigError> = try parse_config("version = \"2\"\n[[sql]]\nengine = \"sqlite\"\nschema = \"a.sql\"\nqueries = \"q.sql\"\nout = \"out\"\n")
+    assert r3.is_err()
+
+    // Invalid engine
+    let r4: Result<Config, ConfigError> = try parse_config("version = \"1\"\n[[sql]]\nengine = \"oracle\"\nschema = \"a.sql\"\nqueries = \"q.sql\"\nout = \"out\"\n")
+    assert r4.is_err()
+
+    // Path traversal rejected
+    let r5: Result<Config, ConfigError> = try parse_config("version = \"1\"\n[[sql]]\nengine = \"sqlite\"\nschema = \"../secret.sql\"\nqueries = \"q.sql\"\nout = \"out\"\n")
+    assert r5.is_err()
+
+    // Absolute out path rejected
+    let r6: Result<Config, ConfigError> = try parse_config("version = \"1\"\n[[sql]]\nengine = \"sqlite\"\nschema = \"a.sql\"\nqueries = \"q.sql\"\nout = \"/tmp/out\"\n")
+    assert r6.is_err()
+
+    // Duplicate out across packages rejected
+    let r7: Result<Config, ConfigError> = try parse_config("""
+version = "1"
+[[sql]]
+engine = "sqlite"
+schema = "a.sql"
+queries = "q1.sql"
+out = "src/db"
+[[sql]]
+engine = "postgresql"
+schema = "b.sql"
+queries = "q2.sql"
+out = "src/db/"
+""")
+    assert r7.is_err()
+
+    // Override with both db_type and column rejected
+    let r8: Result<Config, ConfigError> = try parse_config("""
+version = "1"
+[[overrides]]
+db_type = "uuid"
+column = "users.id"
+blood_type = "str"
+[[sql]]
+engine = "postgresql"
+schema = "a.sql"
+queries = "q.sql"
+out = "src/db"
+""")
+    assert r8.is_err()
+}

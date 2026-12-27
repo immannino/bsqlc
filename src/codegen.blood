@@ -1,0 +1,526 @@
+/// Deterministic Blood `0.0.25` code generator (`models.gen.blood`, `<stem>.gen.blood`, `querier.gen.blood`).
+namespace bsqlc;
+
+/// One generated Blood source file ready for manifest tracking and atomic emission.
+@derive(Eq, Show)
+pub struct GeneratedFile {
+    /// Relative path inside `pkg.out` (e.g. `"models.gen.blood"`).
+    pub output_path: str,
+    /// Sorted source SQL files that contributed to this output.
+    pub source_paths: Vec<str>,
+    /// Deterministic SHA-256 hex digest of the contributing sources.
+    pub source_sha256: str,
+    /// Full generated Blood source text.
+    pub content: str,
+}
+
+/// Group of analyzed queries originating from one `.sql` query file.
+@derive(Eq, Show)
+pub struct QueryFileGroup {
+    pub source_path: str,
+    pub queries: Vec<AnalyzedQuery>,
+}
+
+/// Compute lowercase hex SHA-256 of UTF-8 text.
+pub fn sha256_hex_str(s: str) -> str {
+    let bytes: [u8] = s
+    let digest: [u8; 32] = std.crypto.sha256(bytes)
+    std.enc.hex_32(digest)
+}
+
+/// Compute a combined deterministic SHA-256 over a sorted list of `(path, content)` pairs.
+pub fn sha256_sources(sources: Vec<(str, str)>) -> str {
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    for i in 0u64..sources.len() {
+        let p: [u8] = sources[i].0
+        let c: [u8] = sources[i].1
+        h.update(p)
+        h.update("\0")
+        h.update(c)
+        h.update("\0")
+    }
+    let digest: [u8; 32] = h.finish()
+    std.enc.hex_32(digest)
+}
+
+/// Generate all Blood files (`models.gen.blood`, per-query-file `<stem>.gen.blood`,
+/// and optional `querier.gen.blood`) for one `SqlPackageConfig`.
+pub fn generate_package_files(
+    pkg: SqlPackageConfig,
+    cat: Catalog,
+    schema_sources: Vec<(str, str)>,
+    query_groups: Vec<QueryFileGroup>,
+    query_source_map: Map<str, str>,
+) -> Vec<GeneratedFile> {
+    let files: Vec<GeneratedFile> = []
+    let enum_names: Vec<str> = cat.enum_names()
+
+    // 1. `models.gen.blood`
+    if cat.tables.len() > 0u64 || cat.enums.len() > 0u64 {
+        let schema_paths: Vec<str> = []
+        for i in 0u64..schema_sources.len() {
+            schema_paths.push(schema_sources[i].0.clone())
+        }
+        let models_content: str = emit_models_file(pkg, cat, enum_names)
+        files.push(GeneratedFile {
+            output_path: "models.gen.blood",
+            source_paths: schema_paths,
+            source_sha256: sha256_sources(schema_sources),
+            content: models_content,
+        })
+    }
+
+    // 2. Per-query-file `<stem>.gen.blood`
+    let used_outputs: Set<str> = Set.new<str>()
+    let _ = used_outputs.insert("models.gen.blood")
+    let _ = used_outputs.insert("querier.gen.blood")
+
+    let all_queries: Vec<AnalyzedQuery> = []
+    let all_source_pairs: Vec<(str, str)> = []
+    for i in 0u64..schema_sources.len() {
+        all_source_pairs.push((schema_sources[i].0.clone(), schema_sources[i].1.clone()))
+    }
+
+    for g in 0u64..query_groups.len() {
+        let grp: QueryFileGroup = query_groups[g]
+        if grp.queries.len() == 0u64 { continue }
+        let out_name: str = choose_query_output_name(grp.source_path, mut used_outputs)
+        let q_content: str = emit_query_file(pkg, grp, enum_names)
+
+        let src_pairs: Vec<(str, str)> = []
+        for i in 0u64..schema_sources.len() {
+            src_pairs.push((schema_sources[i].0.clone(), schema_sources[i].1.clone()))
+        }
+        let raw_q_text: str = query_source_map.lookup(grp.source_path) ?? ""
+        src_pairs.push((grp.source_path.clone(), raw_q_text.clone()))
+        all_source_pairs.push((grp.source_path.clone(), raw_q_text))
+
+        files.push(GeneratedFile {
+            output_path: out_name,
+            source_paths: [grp.source_path.clone()],
+            source_sha256: sha256_sources(src_pairs),
+            content: q_content,
+        })
+
+        for qi in 0u64..grp.queries.len() {
+            all_queries.push(grp.queries[qi].clone())
+        }
+    }
+
+    // 3. Optional `querier.gen.blood`
+    if pkg.emit_service && all_queries.len() > 0u64 {
+        let all_paths: Vec<str> = []
+        for i in 0u64..query_groups.len() {
+            if query_groups[i].queries.len() > 0u64 {
+                all_paths.push(query_groups[i].source_path.clone())
+            }
+        }
+        let querier_content: str = emit_querier_file(pkg, all_queries)
+        files.push(GeneratedFile {
+            output_path: "querier.gen.blood",
+            source_paths: all_paths,
+            source_sha256: sha256_sources(all_source_pairs),
+            content: querier_content,
+        })
+    }
+
+    // Sort generated files deterministically by `output_path`.
+    files.sort_by { (a: GeneratedFile, b: GeneratedFile) -> Ordering =>
+        a.output_path.cmp(b.output_path)
+    }
+    files
+}
+
+priv fn choose_query_output_name(source_path: str, mut used: Set<str>) -> str {
+    let base: str = file_stem(source_path)
+    let safe_base: str = to_snake_case(base)
+    let candidate: str = "${safe_base}.gen.blood"
+    if !used.contains(candidate) {
+        let _ = used.insert(candidate.clone())
+        return candidate
+    }
+    let alt: str = "${safe_base}_queries.gen.blood"
+    if !used.contains(alt) {
+        let _ = used.insert(alt.clone())
+        return alt
+    }
+    let n: u64 = 2u64
+    loop {
+        let numbered: str = "${safe_base}_${n}.gen.blood"
+        if !used.contains(numbered) {
+            let _ = used.insert(numbered.clone())
+            return numbered
+        }
+        n += 1u64
+    }
+}
+
+priv fn file_stem(path: str) -> str {
+    let last_slash: Option<u64> = .None
+    for i in 0u64..path.len() {
+        if path.byte(i) == '/' { last_slash = .Some(i) }
+    }
+    let start: u64 = if last_slash is .Some(s) { s + 1u64 } else { 0u64 }
+    let leaf: str = path[start..path.len()].clone()
+    let last_dot: Option<u64> = .None
+    for i in 0u64..leaf.len() {
+        if leaf.byte(i) == '.' { last_dot = .Some(i) }
+    }
+    if last_dot is .Some(d) && d > 0u64 {
+        leaf[0u64..d].clone()
+    } else {
+        leaf
+    }
+}
+
+priv fn build_derives(pkg: SqlPackageConfig, include_row: bool, include_copy: bool) -> str {
+    let parts: Vec<str> = []
+    if include_row { parts.push("sql.Row") }
+    if include_copy { parts.push("Copy") }
+    if pkg.emit_eq_show {
+        parts.push("Eq")
+        parts.push("Show")
+    }
+    if pkg.emit_json_tags {
+        parts.push("std.Json")
+    }
+    if parts.len() == 0u64 {
+        ""
+    } else {
+        "@derive(${std.text.join(parts, ", ")})\n"
+    }
+}
+
+priv fn emit_models_file(pkg: SqlPackageConfig, cat: Catalog, enum_names: Vec<str>) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("// Code generated by bsqlc. DO NOT EDIT.\n")
+    b.push_str("// engine: ${pkg.engine.canonical_name()}\n")
+    b.push_str("namespace ${pkg.namespace_name};\n")
+
+    // Emit PostgreSQL enum types first.
+    for i in 0u64..cat.enums.len() {
+        let e: EnumDef = cat.enums[i]
+        let type_name: str = to_pascal_case(e.name)
+        b.push_str("\n/// SQL enum `${e.name}` (from `${e.source_file}`).\n")
+        b.push_str(build_derives(pkg, false, true))
+        b.push_str("pub enum ${type_name} {\n")
+        let variant_names: Vec<str> = []
+        for j in 0u64..e.values.len() {
+            let vname: str = to_pascal_case(e.values[j])
+            variant_names.push(vname.clone())
+            b.push_str("    ${vname},\n")
+        }
+        b.push_str("}\n\n")
+
+        b.push_str("/// Canonical SQL text representation of `${type_name}`.\n")
+        b.push_str("pub fn ${type_name}.as_str(v: ${type_name}) -> str {\n")
+        b.push_str("    match v {\n")
+        for j in 0u64..e.values.len() {
+            b.push_str("        .${variant_names[j]} => ${quote_blood_str(e.values[j])},\n")
+        }
+        b.push_str("    }\n")
+        b.push_str("}\n\n")
+
+        b.push_str("/// Parse `${type_name}` from its SQL text value.\n")
+        b.push_str("pub fn ${type_name}.from_str(s: str) -> ${type_name} fails { sql.Error } {\n")
+        for j in 0u64..e.values.len() {
+            b.push_str("    if s == ${quote_blood_str(e.values[j])} { return .${variant_names[j]} }\n")
+        }
+        b.push_str("    fail sql.Error.Decode\n")
+        b.push_str("}\n\n")
+
+        b.push_str("impl sql.ToVal for ${type_name} {\n")
+        b.push_str("    fn to_val(v: ${type_name}) -> sql.Val fails { sql.Error } {\n")
+        b.push_str("        sql.Val.Text(v.as_str())\n")
+        b.push_str("    }\n")
+        b.push_str("}\n\n")
+
+        b.push_str("impl sql.FromVal for ${type_name} {\n")
+        b.push_str("    fn from_val(v: sql.Val) -> ${type_name} fails { sql.Error } {\n")
+        b.push_str("        let Option.Some(s) = v.as_str() else { fail sql.Error.Decode }\n")
+        b.push_str("        ${type_name}.from_str(s.to_owned())?\n")
+        b.push_str("    }\n")
+        b.push_str("}\n\n")
+
+        b.push_str("impl sql.Param for ${type_name} {\n")
+        b.push_str("    fn write_sql(x: ${type_name}, mut b: sql.QueryBuilder) {\n")
+        b.push_str("        b.push_to_val(x)\n")
+        b.push_str("    }\n")
+        b.push_str("}\n")
+    }
+
+    // Emit table / view row structs.
+    for i in 0u64..cat.tables.len() {
+        let t: TableDef = cat.tables[i]
+        if t.columns.len() == 0u64 { continue }
+        let kind: str = if t.is_view { "View" } else { "Table" }
+        let struct_name: str = to_pascal_case(singularize(t.name))
+        b.push_str("\n/// ${kind} `${t.name}` (from `${t.source_file}`).\n")
+        b.push_str(build_derives(pkg, true, false))
+        b.push_str("pub struct ${struct_name} {\n")
+        for j in 0u64..t.columns.len() {
+            let c: ColumnDef = t.columns[j]
+            let field_name: str = escape_blood_ident(c.name)
+            let bt: BloodType = map_sql_type(pkg.engine, c.sql_type, c.nullable, enum_names, pkg.overrides, t.name, c.name)
+            if field_name != c.name {
+                b.push_str("    @sql.Row(column: ${quote_blood_str(c.name)})\n")
+            }
+            b.push_str("    pub ${field_name}: ${bt.render()},\n")
+        }
+        b.push_str("}\n")
+    }
+
+    b.to_str() ?? ""
+}
+
+priv fn uses_params_struct(pkg: SqlPackageConfig, q: AnalyzedQuery) -> bool {
+    pkg.params_struct_threshold > 0u64 && q.params.len() >= pkg.params_struct_threshold
+}
+
+priv fn is_scalar_query(q: AnalyzedQuery) -> bool {
+    q.matched_model is .None
+        && q.columns.len() == 1u64
+        && ((q.cmd is .One) || (q.cmd is .Opt))
+}
+
+priv fn query_row_struct_name(q: AnalyzedQuery) -> str {
+    if q.matched_model is .Some(m) {
+        m.clone()
+    } else {
+        "${to_pascal_case(q.name)}Row"
+    }
+}
+
+priv fn query_params_struct_name(q: AnalyzedQuery) -> str {
+    "${to_pascal_case(q.name)}Params"
+}
+
+priv fn query_return_type(q: AnalyzedQuery) -> str {
+    match q.cmd {
+        .Exec => "()",
+        .ExecRows => "i64",
+        .One => {
+            if is_scalar_query(q) {
+                q.columns[0u64].blood_type.render()
+            } else {
+                query_row_struct_name(q)
+            }
+        },
+        .Opt => {
+            if is_scalar_query(q) {
+                // `scalar_opt<T>()` already returns `Option<T>` (None on 0 rows or NULL).
+                "Option<${q.columns[0u64].blood_type.name}>"
+            } else {
+                "Option<${query_row_struct_name(q)}>"
+            }
+        },
+        .Many => "Vec<${query_row_struct_name(q)}>",
+        .ReturningOne => query_row_struct_name(q),
+        .ReturningOpt => "Option<${query_row_struct_name(q)}>",
+        .ReturningAll => "Vec<${query_row_struct_name(q)}>",
+    }
+}
+
+priv fn query_param_list_sig(pkg: SqlPackageConfig, q: AnalyzedQuery) -> str {
+    if uses_params_struct(pkg, q) {
+        "params: ${query_params_struct_name(q)}"
+    } else {
+        let parts: Vec<str> = []
+        for i in 0u64..q.params.len() {
+            let p: QueryParam = q.params[i]
+            let ty: str = if p.is_slice {
+                p.blood_type.render_slice_param()
+            } else {
+                p.blood_type.render()
+            }
+            parts.push("${p.name}: ${ty}")
+        }
+        std.text.join(parts, ", ")
+    }
+}
+
+priv fn query_param_call_args(pkg: SqlPackageConfig, q: AnalyzedQuery) -> str {
+    if uses_params_struct(pkg, q) {
+        "params"
+    } else {
+        let parts: Vec<str> = []
+        for i in 0u64..q.params.len() {
+            parts.push(q.params[i].name.clone())
+        }
+        std.text.join(parts, ", ")
+    }
+}
+
+priv fn is_enum_type(name: str, enum_names: Vec<str>) -> bool {
+    for i in 0u64..enum_names.len() {
+        if to_pascal_case(enum_names[i]) == name { return true }
+    }
+    false
+}
+
+priv fn emit_query_file(pkg: SqlPackageConfig, grp: QueryFileGroup, enum_names: Vec<str>) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("// Code generated by bsqlc. DO NOT EDIT.\n")
+    b.push_str("// source: ${grp.source_path}\n")
+    b.push_str("namespace ${pkg.namespace_name};\n")
+
+    for qi in 0u64..grp.queries.len() {
+        let q: AnalyzedQuery = grp.queries[qi]
+
+        // 1. Emit custom Row struct when query returns rows and neither matches a model nor is scalar.
+        if q.cmd.returns_rows() && q.matched_model is .None && !is_scalar_query(q) && q.columns.len() > 0u64 {
+            let row_name: str = query_row_struct_name(q)
+            b.push_str("\n/// Result row for query `${q.name}` (from `${q.file}:${q.line}`).\n")
+            b.push_str(build_derives(pkg, true, false))
+            b.push_str("pub struct ${row_name} {\n")
+            for c in 0u64..q.columns.len() {
+                let col: ResultColumn = q.columns[c]
+                if col.field_name != col.sql_name {
+                    b.push_str("    @sql.Row(column: ${quote_blood_str(col.sql_name)})\n")
+                }
+                b.push_str("    pub ${col.field_name}: ${col.blood_type.render()},\n")
+            }
+            b.push_str("}\n")
+        }
+
+        // 2. Emit Params struct when parameter count meets threshold.
+        if uses_params_struct(pkg, q) {
+            let pstruct: str = query_params_struct_name(q)
+            b.push_str("\n/// Parameters for query `${q.name}` (from `${q.file}:${q.line}`).\n")
+            b.push_str(build_derives(pkg, false, false))
+            b.push_str("pub struct ${pstruct} {\n")
+            for p in 0u64..q.params.len() {
+                let prm: QueryParam = q.params[p]
+                let fty: str = if prm.is_slice {
+                    prm.blood_type.render_vec_field()
+                } else {
+                    prm.blood_type.render()
+                }
+                b.push_str("    pub ${prm.name}: ${fty},\n")
+            }
+            b.push_str("}\n")
+        }
+
+        // 3. Emit typed query function.
+        b.push_str("\n")
+        for d in 0u64..q.doc_lines.len() {
+            b.push_str("/// ${q.doc_lines[d]}\n")
+        }
+        b.push_str("/// Query `${q.name}` (`${q.cmd.as_str()}`, from `${q.file}:${q.line}`).\n")
+        let sig_params: str = query_param_list_sig(pkg, q)
+        let ret_ty: str = query_return_type(q)
+        let ret_clause: str = if ret_ty == "()" { "" } else { " -> ${ret_ty}" }
+        b.push_str("pub fn ${q.fn_name}(${sig_params})${ret_clause} needs { sql.Db } fails { sql.Error } {\n")
+
+        // Calculate upfront builder hints.
+        let hole_count: u64 = 0u64
+        let static_bytes: u64 = 0u64
+        for pi in 0u64..q.pieces.len() {
+            match q.pieces[pi] {
+                .Lit { text } => { static_bytes += text.len() },
+                .BindParam { .. } | .BindSlice { .. } => { hole_count += 1u64 },
+            }
+        }
+        b.push_str("    let b: sql.QueryBuilder = sql.begin(${hole_count}u64, ${static_bytes}u64)\n")
+        let use_struct: bool = uses_params_struct(pkg, q)
+        for pi in 0u64..q.pieces.len() {
+            match q.pieces[pi] {
+                .Lit { text } => {
+                    b.push_str("    b.lit(${quote_blood_str(text)})\n")
+                },
+                .BindParam { param_index } => {
+                    let prm: QueryParam = q.params[param_index]
+                    let expr: str = if use_struct { "params.${prm.name}" } else { prm.name.clone() }
+                    if prm.blood_type.is_custom && !is_enum_type(prm.blood_type.name, enum_names) && !prm.blood_type.nullable {
+                        b.push_str("    b.push_to_val(${expr})\n")
+                    } else {
+                        b.push_str("    b.val(${expr})\n")
+                    }
+                },
+                .BindSlice { param_index } => {
+                    let prm: QueryParam = q.params[param_index]
+                    let slice_expr: str = if use_struct {
+                        "params.${prm.name}.view_of()"
+                    } else {
+                        prm.name.clone()
+                    }
+                    b.push_str("    b.val(sql.list(${slice_expr}))\n")
+                },
+            }
+        }
+        b.push_str("    let q: sql.Query = b.finish()\n")
+
+        match q.cmd {
+            .Exec => {
+                b.push_str("    let _ = q.exec()?\n")
+            },
+            .ExecRows => {
+                b.push_str("    q.exec()?\n")
+            },
+            .One => {
+                if is_scalar_query(q) {
+                    b.push_str("    q.scalar<${q.columns[0u64].blood_type.render()}>()?\n")
+                } else {
+                    b.push_str("    q.query_one<${query_row_struct_name(q)}>()?\n")
+                }
+            },
+            .Opt => {
+                if is_scalar_query(q) {
+                    b.push_str("    q.scalar_opt<${q.columns[0u64].blood_type.name}>()?\n")
+                } else {
+                    b.push_str("    q.query_opt<${query_row_struct_name(q)}>()?\n")
+                }
+            },
+            .Many => {
+                b.push_str("    q.query_as<${query_row_struct_name(q)}>()?\n")
+            },
+            .ReturningOne => {
+                b.push_str("    q.returning_one<${query_row_struct_name(q)}>()?\n")
+            },
+            .ReturningOpt => {
+                b.push_str("    q.returning_opt<${query_row_struct_name(q)}>()?\n")
+            },
+            .ReturningAll => {
+                b.push_str("    q.returning_all<${query_row_struct_name(q)}>()?\n")
+            },
+        }
+        b.push_str("}\n")
+    }
+
+    b.to_str() ?? ""
+}
+
+priv fn emit_querier_file(pkg: SqlPackageConfig, queries: Vec<AnalyzedQuery>) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("// Code generated by bsqlc. DO NOT EDIT.\n")
+    b.push_str("// engine: ${pkg.engine.canonical_name()}\n")
+    b.push_str("namespace ${pkg.namespace_name};\n\n")
+
+    b.push_str("/// Typed database query service generated by `bsqlc`.\n")
+    b.push_str("/// Provide `QuerierLive` in production or a custom `layer` in tests.\n")
+    b.push_str("pub service Querier {\n")
+    for i in 0u64..queries.len() {
+        let q: AnalyzedQuery = queries[i]
+        let sig_params: str = query_param_list_sig(pkg, q)
+        let ret_ty: str = query_return_type(q)
+        let ret_clause: str = if ret_ty == "()" { "" } else { " -> ${ret_ty}" }
+        b.push_str("    fn ${q.fn_name}(${sig_params})${ret_clause} fails { sql.Error }\n")
+    }
+    b.push_str("}\n\n")
+
+    b.push_str("/// Live `Querier` layer backed by `sql.Db`.\n")
+    b.push_str("pub layer QuerierLive: Querier needs { sql.Db } {\n")
+    for i in 0u64..queries.len() {
+        let q: AnalyzedQuery = queries[i]
+        let sig_params: str = query_param_list_sig(pkg, q)
+        let call_args: str = query_param_call_args(pkg, q)
+        let ret_ty: str = query_return_type(q)
+        let ret_clause: str = if ret_ty == "()" { "" } else { " -> ${ret_ty}" }
+        b.push_str("    fn ${q.fn_name}(${sig_params})${ret_clause} fails { sql.Error } {\n")
+        b.push_str("        ${pkg.namespace_name}.${q.fn_name}(${call_args})?\n")
+        b.push_str("    }\n")
+    }
+    b.push_str("}\n")
+
+    b.to_str() ?? ""
+}

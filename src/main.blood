@@ -1,0 +1,697 @@
+/// `bsqlc`: predictable, type-safe SQL-to-Blood code generator CLI.
+namespace bsqlc;
+
+pub const VERSION: str = "0.1.0"
+
+priv const USAGE: str = "bsqlc ${VERSION} — type-safe SQL-to-Blood code generator (PostgreSQL, MySQL, SQLite)\n\nUSAGE:\n  bsqlc init [--engine postgresql|mysql|sqlite] [--dir DIR]\n  bsqlc generate [--config FILE] [--prune] [--json]\n  bsqlc check [--config FILE] [--json]\n  bsqlc vet [--config FILE] [--json]\n  bsqlc schema [--config FILE] [--json]\n  bsqlc version\n  bsqlc help\n\nEXIT CODES:\n  0  Success\n  1  Verification failed (drift/missing/stale in check, or errors in vet)\n  2  Usage, configuration, SQL parse, or I/O error"
+
+/// Structured CLI execution result for both `main()` and in-process tests.
+@derive(Eq, Show)
+pub struct Outcome {
+    pub code: u8,
+    pub stdout: str = "",
+    pub stderr: str = "",
+}
+
+@derive(std.Json)
+priv struct JsonDiag {
+    pub severity: str,
+    pub code: str,
+    pub file: str,
+    pub line: u64,
+    pub query: str,
+    pub message: str,
+}
+
+@derive(std.Json)
+priv struct JsonGenerateOut {
+    pub ok: bool,
+    pub written: Vec<str>,
+    pub unchanged: Vec<str>,
+    pub pruned: Vec<str>,
+    pub warnings: Vec<JsonDiag>,
+}
+
+@derive(std.Json)
+priv struct JsonCheckOut {
+    pub ok: bool,
+    pub issues: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct JsonVetOut {
+    pub ok: bool,
+    pub error_count: u64,
+    pub warning_count: u64,
+    pub diagnostics: Vec<JsonDiag>,
+}
+
+@derive(std.Json)
+priv struct JsonColumn {
+    pub name: str,
+    pub sql_type: str,
+    pub blood_type: str,
+    pub nullable: bool,
+    pub primary_key: bool,
+}
+
+@derive(std.Json)
+priv struct JsonTable {
+    pub name: str,
+    pub model: str,
+    pub kind: str,
+    pub source_file: str,
+    pub columns: Vec<JsonColumn>,
+}
+
+@derive(std.Json)
+priv struct JsonEnum {
+    pub name: str,
+    pub blood_type: str,
+    pub values: Vec<str>,
+    pub source_file: str,
+}
+
+@derive(std.Json)
+priv struct JsonSchemaPkg {
+    pub engine: str,
+    pub namespace_name: str,
+    pub out: str,
+    pub enums: Vec<JsonEnum>,
+    pub tables: Vec<JsonTable>,
+}
+
+@derive(std.Json)
+priv struct JsonSchemaOut {
+    pub packages: Vec<JsonSchemaPkg>,
+}
+
+priv struct CliError {
+    priv code: u8,
+    priv message: str,
+}
+
+priv fn usage_err(msg: str) -> CliError {
+    CliError { code: 2u8, message: msg.clone() }
+}
+
+priv fn io_err(msg: str) -> CliError {
+    CliError { code: 2u8, message: msg.clone() }
+}
+
+priv struct LoadedPackage {
+    priv pkg: SqlPackageConfig,
+    priv out_dir: str,
+    priv catalog: Catalog,
+    priv schema_sources: Vec<(str, str)>,
+    priv query_groups: Vec<QueryFileGroup>,
+    priv query_source_map: Map<str, str>,
+    priv all_queries: Vec<AnalyzedQuery>,
+    priv diagnostics: Vec<Diagnostic>,
+}
+
+priv fn to_json_diag(d: Diagnostic) -> JsonDiag {
+    JsonDiag {
+        severity: d.severity.as_str(),
+        code: d.code.clone(),
+        file: d.file.clone(),
+        line: d.line,
+        query: d.query_name.clone(),
+        message: d.message.clone(),
+    }
+}
+
+priv fn format_diag_human(d: Diagnostic) -> str {
+    let loc: str = if d.line > 0u64 { "${d.file}:${d.line}" } else { d.file.clone() }
+    let qtag: str = if d.query_name.len() > 0u64 { " [${d.query_name}]" } else { "" }
+    "${d.severity.as_str()}[${d.code}] ${loc}${qtag}: ${d.message}"
+}
+
+priv fn config_base_dir(config_path: str) -> str {
+    let last_slash: Option<u64> = .None
+    for i in 0u64..config_path.len() {
+        if config_path.byte(i) == '/' { last_slash = .Some(i) }
+    }
+    if last_slash is .Some(idx) {
+        if idx == 0u64 { "/" } else { config_path[0u64..idx].clone() }
+    } else {
+        "."
+    }
+}
+
+priv fn join_from_base(base: str, rel: str) -> str {
+    if base.len() == 0u64 || base == "." { rel.clone() } else { std.path.join(base, rel) }
+}
+
+/// Recursively collect `.sql` files from a path (file or directory) in deterministic sorted order.
+priv fn collect_sql_files(base_dir: str, rel_entry: str, mut out: Vec<(str, str)>, mut seen: Set<str>) needs { std.sys.Fs } fails { CliError } {
+    let full: str = join_from_base(base_dir, rel_entry)
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(full)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_err("bsqlc: cannot access '${full}': ${kind}"),
+    }
+    if st.kind is std.sys.FileKind.File {
+        if !seen.contains(rel_entry) {
+            let _ = seen.insert(rel_entry.clone())
+            out.push((rel_entry.clone(), full))
+        }
+        return
+    }
+    if st.kind is std.sys.FileKind.Dir {
+        let entries: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list(full)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail io_err("bsqlc: cannot list directory '${full}': ${kind}"),
+        }
+        // Sort directory entries by name for deterministic traversal.
+        entries.sort_by { (a: std.sys.DirEntry, b: std.sys.DirEntry) -> Ordering =>
+            a.name.cmp(b.name)
+        }
+        for i in 0u64..entries.len() {
+            let e: std.sys.DirEntry = entries[i]
+            if e.name.starts_with(".") { continue }
+            let child_rel: str = "${rel_entry}/${e.name}"
+            if e.kind is std.sys.FileKind.Dir {
+                collect_sql_files(base_dir, child_rel, mut out, mut seen)?
+            } else if (e.kind is std.sys.FileKind.File) && ascii_lower(e.name).ends_with(".sql") {
+                if !seen.contains(child_rel) {
+                    let _ = seen.insert(child_rel.clone())
+                    out.push((child_rel.clone(), join_from_base(base_dir, child_rel)))
+                }
+            }
+        }
+        return
+    }
+    fail io_err("bsqlc: '${full}' is neither a regular file nor a directory")
+}
+
+priv fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { CliError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_err("bsqlc: cannot read '${path}': ${kind}"),
+        std.Malformed { .. } => fail io_err("bsqlc: '${path}' is not valid UTF-8"),
+    }
+}
+
+priv fn load_workspace_packages(config_path: str) -> Vec<LoadedPackage> needs { std.sys.Fs } fails { CliError } {
+    let raw_cfg: str = read_text_file(config_path)?
+    let cfg: Config = try {
+        parse_config(raw_cfg)?
+    } catch {
+        ConfigError { message } => fail usage_err(message),
+    }
+    let base_dir: str = config_base_dir(config_path)
+    let loaded: Vec<LoadedPackage> = Vec.with_capacity<LoadedPackage>(cfg.packages.len())
+
+    for p in 0u64..cfg.packages.len() {
+        let pkg: SqlPackageConfig = cfg.packages[p]
+        let diags: Vec<Diagnostic> = []
+
+        // 1. Collect and apply schema files in deterministic sorted order.
+        let schema_files: Vec<(str, str)> = []
+        let seen_schema: Set<str> = Set.new<str>()
+        for s in 0u64..pkg.schema.len() {
+            collect_sql_files(base_dir, pkg.schema[s], mut schema_files, mut seen_schema)?
+        }
+        schema_files.sort_by { (a: (str, str), b: (str, str)) -> Ordering => a.0.cmp(b.0) }
+
+        let cat: Catalog = Catalog.new()
+        let schema_sources: Vec<(str, str)> = Vec.with_capacity<(str, str)>(schema_files.len())
+        for i in 0u64..schema_files.len() {
+            let rel: str = schema_files[i].0
+            let full: str = schema_files[i].1
+            let text: str = read_text_file(full)?
+            let d: Vec<Diagnostic> = apply_schema_file(pkg.engine, mut cat, rel, text)
+            for k in 0u64..d.len() { diags.push(d[k].clone()) }
+            schema_sources.push((rel.clone(), text))
+        }
+        cat.sort_deterministic()
+
+        // 2. Collect and analyze query files in deterministic sorted order.
+        let query_files: Vec<(str, str)> = []
+        let seen_queries: Set<str> = Set.new<str>()
+        for q in 0u64..pkg.queries.len() {
+            collect_sql_files(base_dir, pkg.queries[q], mut query_files, mut seen_queries)?
+        }
+        query_files.sort_by { (a: (str, str), b: (str, str)) -> Ordering => a.0.cmp(b.0) }
+
+        let query_groups: Vec<QueryFileGroup> = []
+        let query_source_map: Map<str, str> = Map.new<str, str>()
+        let all_queries: Vec<AnalyzedQuery> = []
+
+        for i in 0u64..query_files.len() {
+            let rel: str = query_files[i].0
+            let full: str = query_files[i].1
+            let text: str = read_text_file(full)?
+            query_source_map.insert(rel.clone(), text.clone())
+            let (raws, parse_diags) = parse_query_file(rel, text)
+            for k in 0u64..parse_diags.len() { diags.push(parse_diags[k].clone()) }
+
+            let analyzed_in_file: Vec<AnalyzedQuery> = Vec.with_capacity<AnalyzedQuery>(raws.len())
+            for r in 0u64..raws.len() {
+                let (aq, q_diags) = analyze_query(pkg, cat, raws[r])
+                for k in 0u64..q_diags.len() { diags.push(q_diags[k].clone()) }
+                analyzed_in_file.push(aq.clone())
+                all_queries.push(aq)
+            }
+            query_groups.push(QueryFileGroup { source_path: rel.clone(), queries: analyzed_in_file })
+        }
+
+        // 3. Run static vet checks.
+        let vet_diags: Vec<Diagnostic> = vet_queries(pkg, all_queries)
+        for k in 0u64..vet_diags.len() { diags.push(vet_diags[k].clone()) }
+
+        loaded.push(LoadedPackage {
+            pkg: pkg.clone(),
+            out_dir: join_from_base(base_dir, pkg.out),
+            catalog: cat,
+            schema_sources,
+            query_groups,
+            query_source_map,
+            all_queries,
+            diagnostics: diags,
+        })
+    }
+
+    loaded
+}
+
+priv fn cmd_init(args: Vec<str>) -> Outcome needs { std.sys.Fs } {
+    let engine: Engine = .Sqlite
+    let target_dir: str = "."
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--engine" {
+            if i + 1u64 >= args.len() {
+                return Outcome { code: 2u8, stderr: "bsqlc init: --engine requires postgresql, mysql, or sqlite" }
+            }
+            let .Some(eng) = Engine.parse(args[i + 1u64]) else {
+                return Outcome { code: 2u8, stderr: "bsqlc init: unknown engine '${args[i + 1u64]}' (expected postgresql, mysql, or sqlite)" }
+            }
+            engine = eng
+            i += 2u64
+        } else if a == "--dir" {
+            if i + 1u64 >= args.len() {
+                return Outcome { code: 2u8, stderr: "bsqlc init: --dir requires a directory path" }
+            }
+            if has_control_byte(args[i + 1u64]) || args[i + 1u64].len() == 0u64 {
+                return Outcome { code: 2u8, stderr: "bsqlc init: invalid --dir path" }
+            }
+            target_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            return Outcome { code: 2u8, stderr: "bsqlc init: unknown argument '${a}'\n${USAGE}" }
+        }
+    }
+
+    let cfg_path: str = join_from_base(target_dir, "bsqlc.toml")
+    let mig_dir: str = join_from_base(target_dir, "migrations")
+    let qry_dir: str = join_from_base(target_dir, "queries")
+    let mig_file: str = join_from_base(mig_dir, "001_init.sql")
+    let qry_file: str = join_from_base(qry_dir, "users.sql")
+
+    let eng_name: str = engine.canonical_name()
+    let cfg_text: str = "version = \"1\"\n\n[[sql]]\nengine = \"${eng_name}\"\nschema = [\"migrations/\"]\nqueries = [\"queries/\"]\nout = \"src/db\"\nnamespace = \"db\"\nemit_json_tags = true\nemit_eq_show = true\nemit_service = true\nparams_struct_threshold = 3\nrequire_where_on_mutation = true\n"
+
+    let (mig_text, qry_text): (str, str) = match engine {
+        .Postgresql => (
+            "-- +tofu Up\nCREATE TABLE users (\n    id BIGSERIAL PRIMARY KEY,\n    email TEXT NOT NULL UNIQUE,\n    bio TEXT\n);\n\n-- +tofu Down\nDROP TABLE users;\n",
+            "-- Fetch a user by primary key.\n-- name: GetUser :one\nSELECT id, email, bio FROM users WHERE id = $1;\n\n-- List all users in deterministic order.\n-- name: ListUsers :many\nSELECT id, email, bio FROM users ORDER BY id;\n\n-- Create a user and return the inserted row.\n-- name: CreateUser :returning_one\nINSERT INTO users (email, bio) VALUES ($1, $2) RETURNING id, email, bio;\n\n-- Delete a user by primary key.\n-- name: DeleteUser :exec\nDELETE FROM users WHERE id = $1;\n",
+        ),
+        .Mysql => (
+            "-- +tofu Up\nCREATE TABLE users (\n    id BIGINT AUTO_INCREMENT PRIMARY KEY,\n    email VARCHAR(255) NOT NULL UNIQUE,\n    bio TEXT\n);\n\n-- +tofu Down\nDROP TABLE users;\n",
+            "-- Fetch a user by primary key.\n-- name: GetUser :one\nSELECT id, email, bio FROM users WHERE id = ?;\n\n-- List all users in deterministic order.\n-- name: ListUsers :many\nSELECT id, email, bio FROM users ORDER BY id;\n\n-- Create a user.\n-- name: CreateUser :execrows\nINSERT INTO users (email, bio) VALUES (?, ?);\n\n-- Delete a user by primary key.\n-- name: DeleteUser :exec\nDELETE FROM users WHERE id = ?;\n",
+        ),
+        .Sqlite => (
+            "-- +tofu Up\nCREATE TABLE users (\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\n    email TEXT NOT NULL UNIQUE,\n    bio TEXT\n);\n\n-- +tofu Down\nDROP TABLE users;\n",
+            "-- Fetch a user by primary key.\n-- name: GetUser :one\nSELECT id, email, bio FROM users WHERE id = ?;\n\n-- List all users in deterministic order.\n-- name: ListUsers :many\nSELECT id, email, bio FROM users ORDER BY id;\n\n-- Create a user and return the inserted row.\n-- name: CreateUser :returning_one\nINSERT INTO users (email, bio) VALUES (?, ?) RETURNING id, email, bio;\n\n-- Delete a user by primary key.\n-- name: DeleteUser :exec\nDELETE FROM users WHERE id = ?;\n",
+        ),
+    }
+
+    try {
+        if std.sys.Fs.exists(cfg_path)? {
+            return Outcome { code: 2u8, stderr: "bsqlc init: '${cfg_path}' already exists" }
+        }
+        std.sys.Fs.make_dir_all(mig_dir)?
+        std.sys.Fs.make_dir_all(qry_dir)?
+        let b_cfg: [u8] = cfg_text
+        let b_mig: [u8] = mig_text
+        let b_qry: [u8] = qry_text
+        std.sys.Fs.write_atomic(cfg_path, b_cfg)?
+        std.sys.Fs.write_atomic(mig_file, b_mig)?
+        std.sys.Fs.write_atomic(qry_file, b_qry)?
+    } catch {
+        std.sys.IoError { kind, .. } => return Outcome { code: 2u8, stderr: "bsqlc init: I/O error: ${kind}" },
+    }
+
+    Outcome {
+        code: 0u8,
+        stdout: "initialized bsqlc (${eng_name}):\n  ${cfg_path}\n  ${mig_file}\n  ${qry_file}\nnext: run 'bsqlc generate'\n",
+    }
+}
+
+priv fn parse_common_flags(args: Vec<str>, allow_prune: bool) -> (str, bool, bool) fails { CliError } {
+    let config_path: str = "bsqlc.toml"
+    let prune: bool = false
+    let json_mode: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--config" || a == "-c" {
+            if i + 1u64 >= args.len() {
+                fail usage_err("bsqlc: ${a} requires a file path")
+            }
+            let p: str = args[i + 1u64].clone()
+            if p.len() == 0u64 || has_control_byte(p) {
+                fail usage_err("bsqlc: invalid config path")
+            }
+            config_path = p
+            i += 2u64
+        } else if a == "--prune" {
+            if !allow_prune {
+                fail usage_err("bsqlc: --prune is only valid for 'generate'")
+            }
+            prune = true
+            i += 1u64
+        } else if a == "--json" {
+            json_mode = true
+            i += 1u64
+        } else {
+            fail usage_err("bsqlc: unknown option '${a}'\n${USAGE}")
+        }
+    }
+    (config_path, prune, json_mode)
+}
+
+priv fn cmd_generate(args: Vec<str>) -> Outcome needs { std.sys.Fs } {
+    let (config_path, prune, json_mode) = try {
+        parse_common_flags(args, true)?
+    } catch {
+        CliError { code, message } => return Outcome { code, stderr: message },
+    }
+    let pkgs: Vec<LoadedPackage> = try {
+        load_workspace_packages(config_path)?
+    } catch {
+        CliError { code, message } => return Outcome { code, stderr: message },
+    }
+
+    let all_errors: Vec<Diagnostic> = []
+    let all_warnings: Vec<Diagnostic> = []
+    for i in 0u64..pkgs.len() {
+        for d in 0u64..pkgs[i].diagnostics.len() {
+            let diag: Diagnostic = pkgs[i].diagnostics[d]
+            if diag.severity is .Error {
+                all_errors.push(diag.clone())
+            } else {
+                all_warnings.push(diag.clone())
+            }
+        }
+    }
+    if all_errors.len() > 0u64 {
+        if json_mode {
+            let jds: Vec<JsonDiag> = []
+            for i in 0u64..all_errors.len() { jds.push(to_json_diag(all_errors[i])) }
+            for i in 0u64..all_warnings.len() { jds.push(to_json_diag(all_warnings[i])) }
+            let out: JsonVetOut = JsonVetOut {
+                ok: false,
+                error_count: all_errors.len(),
+                warning_count: all_warnings.len(),
+                diagnostics: jds,
+            }
+            return Outcome { code: 2u8, stdout: "${std.json.encode(out)}\n" }
+        }
+        let lines: Vec<str> = []
+        for i in 0u64..all_errors.len() { lines.push(format_diag_human(all_errors[i])) }
+        return Outcome { code: 2u8, stderr: std.text.join(lines, "\n") }
+    }
+
+    let written: Vec<str> = []
+    let unchanged: Vec<str> = []
+    let pruned: Vec<str> = []
+
+    for i in 0u64..pkgs.len() {
+        let lp: LoadedPackage = pkgs[i]
+        let generated: Vec<GeneratedFile> = generate_package_files(
+            lp.pkg,
+            lp.catalog,
+            lp.schema_sources,
+            lp.query_groups,
+            lp.query_source_map,
+        )
+        let summary: WriteSummary = try {
+            write_package_outputs(lp.out_dir, generated, prune)?
+        } catch {
+            ManifestError { message } => return Outcome { code: 2u8, stderr: message },
+        }
+        for k in 0u64..summary.written.len() { written.push(summary.written[k].clone()) }
+        for k in 0u64..summary.unchanged.len() { unchanged.push(summary.unchanged[k].clone()) }
+        for k in 0u64..summary.pruned.len() { pruned.push(summary.pruned[k].clone()) }
+    }
+
+    if json_mode {
+        let jw: Vec<JsonDiag> = []
+        for i in 0u64..all_warnings.len() { jw.push(to_json_diag(all_warnings[i])) }
+        let out: JsonGenerateOut = JsonGenerateOut { ok: true, written, unchanged, pruned, warnings: jw }
+        return Outcome { code: 0u8, stdout: "${std.json.encode(out)}\n" }
+    }
+
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..written.len() { b.push_str("wrote ${written[i]}\n") }
+    for i in 0u64..pruned.len() { b.push_str("pruned ${pruned[i]}\n") }
+    b.push_str("bsqlc generate: ${written.len()} written, ${unchanged.len()} unchanged, ${pruned.len()} pruned\n")
+    let warn_lines: Vec<str> = []
+    for i in 0u64..all_warnings.len() { warn_lines.push(format_diag_human(all_warnings[i])) }
+    Outcome {
+        code: 0u8,
+        stdout: b.to_str() ?? "",
+        stderr: if warn_lines.len() > 0u64 { std.text.join(warn_lines, "\n") } else { "" },
+    }
+}
+
+priv fn cmd_check(args: Vec<str>) -> Outcome needs { std.sys.Fs } {
+    let (config_path, _, json_mode) = try {
+        parse_common_flags(args, false)?
+    } catch {
+        CliError { code, message } => return Outcome { code, stderr: message },
+    }
+    let pkgs: Vec<LoadedPackage> = try {
+        load_workspace_packages(config_path)?
+    } catch {
+        CliError { code, message } => return Outcome { code, stderr: message },
+    }
+
+    let all_errors: Vec<Diagnostic> = []
+    for i in 0u64..pkgs.len() {
+        for d in 0u64..pkgs[i].diagnostics.len() {
+            if pkgs[i].diagnostics[d].severity is .Error {
+                all_errors.push(pkgs[i].diagnostics[d].clone())
+            }
+        }
+    }
+    if all_errors.len() > 0u64 {
+        let lines: Vec<str> = []
+        for i in 0u64..all_errors.len() { lines.push(format_diag_human(all_errors[i])) }
+        return Outcome { code: 2u8, stderr: std.text.join(lines, "\n") }
+    }
+
+    let issues: Vec<str> = []
+    for i in 0u64..pkgs.len() {
+        let lp: LoadedPackage = pkgs[i]
+        let generated: Vec<GeneratedFile> = generate_package_files(
+            lp.pkg,
+            lp.catalog,
+            lp.schema_sources,
+            lp.query_groups,
+            lp.query_source_map,
+        )
+        let pkg_issues: Vec<str> = try {
+            check_package_outputs(lp.out_dir, generated)?
+        } catch {
+            ManifestError { message } => return Outcome { code: 2u8, stderr: message },
+        }
+        for k in 0u64..pkg_issues.len() { issues.push(pkg_issues[k].clone()) }
+    }
+
+    let ok: bool = issues.len() == 0u64
+    if json_mode {
+        let out: JsonCheckOut = JsonCheckOut { ok, issues }
+        return Outcome { code: if ok { 0u8 } else { 1u8 }, stdout: "${std.json.encode(out)}\n" }
+    }
+    if ok {
+        Outcome { code: 0u8, stdout: "bsqlc check: up to date\n" }
+    } else {
+        Outcome { code: 1u8, stderr: std.text.join(issues, "\n") }
+    }
+}
+
+priv fn cmd_vet(args: Vec<str>) -> Outcome needs { std.sys.Fs } {
+    let (config_path, _, json_mode) = try {
+        parse_common_flags(args, false)?
+    } catch {
+        CliError { code, message } => return Outcome { code, stderr: message },
+    }
+    let pkgs: Vec<LoadedPackage> = try {
+        load_workspace_packages(config_path)?
+    } catch {
+        CliError { code, message } => return Outcome { code, stderr: message },
+    }
+
+    let all_diags: Vec<Diagnostic> = []
+    let err_count: u64 = 0u64
+    let warn_count: u64 = 0u64
+    for i in 0u64..pkgs.len() {
+        for d in 0u64..pkgs[i].diagnostics.len() {
+            let diag: Diagnostic = pkgs[i].diagnostics[d]
+            if diag.severity is .Error { err_count += 1u64 } else { warn_count += 1u64 }
+            all_diags.push(diag.clone())
+        }
+    }
+    let ok: bool = err_count == 0u64
+    if json_mode {
+        let jds: Vec<JsonDiag> = []
+        for i in 0u64..all_diags.len() { jds.push(to_json_diag(all_diags[i])) }
+        let out: JsonVetOut = JsonVetOut {
+            ok,
+            error_count: err_count,
+            warning_count: warn_count,
+            diagnostics: jds,
+        }
+        return Outcome { code: if ok { 0u8 } else { 1u8 }, stdout: "${std.json.encode(out)}\n" }
+    }
+    if all_diags.len() == 0u64 {
+        return Outcome { code: 0u8, stdout: "bsqlc vet: ok (0 errors, 0 warnings)\n" }
+    }
+    let lines: Vec<str> = []
+    for i in 0u64..all_diags.len() { lines.push(format_diag_human(all_diags[i])) }
+    let text: str = std.text.join(lines, "\n")
+    if ok {
+        Outcome { code: 0u8, stdout: "bsqlc vet: ok (0 errors, ${warn_count} warnings)\n", stderr: text }
+    } else {
+        Outcome { code: 1u8, stderr: text }
+    }
+}
+
+priv fn cmd_schema(args: Vec<str>) -> Outcome needs { std.sys.Fs } {
+    let (config_path, _, json_mode) = try {
+        parse_common_flags(args, false)?
+    } catch {
+        CliError { code, message } => return Outcome { code, stderr: message },
+    }
+    let pkgs: Vec<LoadedPackage> = try {
+        load_workspace_packages(config_path)?
+    } catch {
+        CliError { code, message } => return Outcome { code, stderr: message },
+    }
+
+    if json_mode {
+        let jpkgs: Vec<JsonSchemaPkg> = []
+        for i in 0u64..pkgs.len() {
+            let lp: LoadedPackage = pkgs[i]
+            let enum_names: Vec<str> = lp.catalog.enum_names()
+            let jenums: Vec<JsonEnum> = []
+            for e in 0u64..lp.catalog.enums.len() {
+                let ed: EnumDef = lp.catalog.enums[e]
+                jenums.push(JsonEnum {
+                    name: ed.name.clone(),
+                    blood_type: to_pascal_case(ed.name),
+                    values: ed.values.clone(),
+                    source_file: ed.source_file.clone(),
+                })
+            }
+            let jtables: Vec<JsonTable> = []
+            for t in 0u64..lp.catalog.tables.len() {
+                let td: TableDef = lp.catalog.tables[t]
+                let jcols: Vec<JsonColumn> = []
+                for c in 0u64..td.columns.len() {
+                    let cd: ColumnDef = td.columns[c]
+                    let bt: BloodType = map_sql_type(lp.pkg.engine, cd.sql_type, cd.nullable, enum_names, lp.pkg.overrides, td.name, cd.name)
+                    jcols.push(JsonColumn {
+                        name: cd.name.clone(),
+                        sql_type: cd.sql_type.clone(),
+                        blood_type: bt.render(),
+                        nullable: cd.nullable,
+                        primary_key: cd.is_primary_key,
+                    })
+                }
+                jtables.push(JsonTable {
+                    name: td.name.clone(),
+                    model: to_pascal_case(singularize(td.name)),
+                    kind: if td.is_view { "view" } else { "table" },
+                    source_file: td.source_file.clone(),
+                    columns: jcols,
+                })
+            }
+            jpkgs.push(JsonSchemaPkg {
+                engine: lp.pkg.engine.canonical_name(),
+                namespace_name: lp.pkg.namespace_name.clone(),
+                out: lp.pkg.out.clone(),
+                enums: jenums,
+                tables: jtables,
+            })
+        }
+        let out: JsonSchemaOut = JsonSchemaOut { packages: jpkgs }
+        return Outcome { code: 0u8, stdout: "${std.json.encode(out)}\n" }
+    }
+
+    let chunks: Vec<str> = []
+    for i in 0u64..pkgs.len() {
+        chunks.push(format_catalog_human(pkgs[i].catalog, pkgs[i].pkg))
+    }
+    Outcome { code: 0u8, stdout: std.text.join(chunks, "\n---\n") }
+}
+
+/// Dispatch CLI arguments and return an `Outcome` (testable without exiting the process).
+pub fn run_cli(args: Vec<str>) -> Outcome needs { std.sys.Fs } {
+    if args.len() == 0u64 {
+        return Outcome { code: 2u8, stderr: USAGE }
+    }
+    let cmd: str = args[0u64]
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        return Outcome { code: 0u8, stdout: "${USAGE}\n" }
+    }
+    if cmd == "version" || cmd == "--version" || cmd == "-V" {
+        return Outcome { code: 0u8, stdout: "bsqlc ${VERSION}\n" }
+    }
+    if cmd == "init" {
+        return cmd_init(args)
+    }
+    if cmd == "generate" {
+        return cmd_generate(args)
+    }
+    if cmd == "check" {
+        return cmd_check(args)
+    }
+    if cmd == "vet" {
+        return cmd_vet(args)
+    }
+    if cmd == "schema" {
+        return cmd_schema(args)
+    }
+    Outcome { code: 2u8, stderr: "bsqlc: unknown command '${cmd}'\n${USAGE}" }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let args: Vec<str> = std.os.args()
+        let out: Outcome = run_cli(args)
+        let write_failed: bool = false
+        if out.stdout.len() > 0u64 {
+            let bytes: [u8] = out.stdout
+            try {
+                std.sys.Stdio.write_out(bytes)?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("bsqlc: stdout write failed: ${err.kind}")
+                    write_failed = true
+                },
+            }
+        }
+        if out.stderr.len() > 0u64 {
+            std.sys.Stdio.eprintln(out.stderr)
+        }
+        if write_failed && out.code == 0u8 { 1u8 } else { out.code }
+    }
+}

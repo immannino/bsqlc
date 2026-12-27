@@ -1,0 +1,445 @@
+/// Strict, predictable `bsqlc.toml` configuration parser, validator, and diagnostics model.
+namespace bsqlc;
+
+/// Diagnostic severity for `vet`, schema parsing, and query analysis.
+@derive(Copy, Eq, Show)
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+/// Canonical lowercase string for `Severity`.
+pub fn Severity.as_str(s: Severity) -> str {
+    match s {
+        .Error => "error",
+        .Warning => "warning",
+    }
+}
+
+/// Structured diagnostic emitted during config loading, DDL parsing, query analysis, or `vet`.
+@derive(Eq, Show)
+pub struct Diagnostic {
+    pub severity: Severity,
+    pub code: str,
+    pub file: str,
+    pub line: u64 = 0u64,
+    pub query_name: str = "",
+    pub message: str,
+}
+
+/// Type override entry (`[[overrides]]` or `[[sql.overrides]]`).
+@derive(Eq, Show)
+pub struct TypeOverride {
+    pub db_type: Option<str> = .None,
+    pub column: Option<str> = .None,
+    pub blood_type: str,
+    pub nullable: Option<bool> = .None,
+}
+
+/// Configuration for one SQL generation unit (`[[sql]]`).
+@derive(Eq, Show)
+pub struct SqlPackageConfig {
+    pub engine: Engine,
+    pub schema: Vec<str>,
+    pub queries: Vec<str>,
+    pub out: str,
+    pub namespace_name: str,
+    pub emit_json_tags: bool = true,
+    pub emit_eq_show: bool = true,
+    pub emit_service: bool = true,
+    pub params_struct_threshold: u64 = 3u64,
+    pub strict_order_by: bool = false,
+    pub forbid_select_star: bool = false,
+    pub require_where_on_mutation: bool = true,
+    pub overrides: Vec<TypeOverride> = [],
+}
+
+/// Top-level `bsqlc.toml` configuration.
+@derive(Eq, Show)
+pub struct Config {
+    pub version: str,
+    pub packages: Vec<SqlPackageConfig>,
+}
+
+/// Configuration loading or validation failure.
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub message: str,
+}
+
+priv fn cfg_err(msg: str) -> ConfigError {
+    ConfigError { message: msg.clone() }
+}
+
+/// Return true if `path` contains a NUL or ASCII control byte.
+pub fn has_control_byte(path: str) -> bool {
+    for i in 0u64..path.len() {
+        let b: u8 = path.byte(i)
+        if b < ' ' || b == 127u8 { return true }
+    }
+    false
+}
+
+/// Return true when `path` is a safe relative path (non-empty, not absolute, no `..`,
+/// no backslashes, no control bytes, no empty segments).
+pub fn is_safe_rel_path(path: str) -> bool {
+    if path.len() == 0u64 || path.byte(0u64) == '/' || std.path.has_win_prefix(path) {
+        return false
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= path.len() {
+        if i < path.len() {
+            let b: u8 = path.byte(i)
+            if b < ' ' || b == 127u8 || b == '\\' { return false }
+        }
+        if i == path.len() || path.byte(i) == '/' {
+            if i == start {
+                // Allow a single trailing slash on directory entries (e.g. `migrations/`).
+                if i != path.len() { return false }
+            } else {
+                let seg: str = path[start..i]
+                if seg == ".." || seg == "." { return false }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Strip leading `./` and trailing `/` from a validated relative path.
+pub fn clean_rel_path(path: str) -> str {
+    let start: u64 = 0u64
+    let n: u64 = path.len()
+    while n - start >= 2u64 && path.byte(start) == '.' && path.byte(start + 1u64) == '/' {
+        start += 2u64
+        while start < n && path.byte(start) == '/' { start += 1u64 }
+    }
+    let end: u64 = n
+    while end > start && path.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    if start == end { "" } else { path[start..end].clone() }
+}
+
+/// Validate a Blood namespace path like `"db"` or `"myapp.db"`.
+pub fn is_valid_namespace(ns: str) -> bool {
+    if ns.len() == 0u64 { return false }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= ns.len() {
+        if i == ns.len() || ns.byte(i) == '.' {
+            if i == start { return false }
+            let seg: str = ns[start..i]
+            let first: u8 = seg.byte(0u64)
+            let ok_first: bool = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_'
+            if !ok_first { return false }
+            for j in 1u64..seg.len() {
+                let c: u8 = seg.byte(j)
+                let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+                if !ok { return false }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn default_namespace_from_out(out: str) -> str {
+    let cleaned: str = clean_rel_path(out)
+    let last_slash: Option<u64> = .None
+    for i in 0u64..cleaned.len() {
+        if cleaned.byte(i) == '/' { last_slash = .Some(i) }
+    }
+    let leaf: str = if last_slash is .Some(idx) && idx + 1u64 < cleaned.len() {
+        cleaned[idx + 1u64..cleaned.len()].clone()
+    } else {
+        cleaned
+    }
+    let candidate: str = to_snake_case(leaf)
+    if is_valid_namespace(candidate) { candidate } else { "db" }
+}
+
+priv fn parse_string_or_list(v: toml.Value, field: str, ctx: str) -> Vec<str> fails { ConfigError } {
+    match v {
+        .Str { v: s } => {
+            let cleaned: str = clean_rel_path(s)
+            if !is_safe_rel_path(cleaned) {
+                fail cfg_err("${ctx}.${field}: unsafe or empty path '${s}'")
+            }
+            [cleaned]
+        },
+        .Array { items } => {
+            if items.len() == 0u64 {
+                fail cfg_err("${ctx}.${field}: must contain at least one path")
+            }
+            let out: Vec<str> = Vec.with_capacity<str>(items.len())
+            for i in 0u64..items.len() {
+                let toml.Value.Str { v: s } = items[i] else {
+                    fail cfg_err("${ctx}.${field}[${i}]: expected string path")
+                }
+                let cleaned: str = clean_rel_path(s)
+                if !is_safe_rel_path(cleaned) {
+                    fail cfg_err("${ctx}.${field}[${i}]: unsafe or empty path '${s}'")
+                }
+                out.push(cleaned)
+            }
+            out
+        },
+        _ => fail cfg_err("${ctx}.${field}: expected string or array of strings"),
+    }
+}
+
+priv fn parse_override(v: toml.Value, ctx: str) -> TypeOverride fails { ConfigError } {
+    let toml.Value.Table { entries } = v else {
+        fail cfg_err("${ctx}: expected table")
+    }
+    let db_type: Option<str> = .None
+    let column: Option<str> = .None
+    let blood_type: Option<str> = .None
+    let nullable: Option<bool> = .None
+    for i in 0u64..entries.len() {
+        let k: str = entries[i].key
+        let val: toml.Value = entries[i].value
+        if k == "db_type" {
+            let toml.Value.Str { v: s } = val else {
+                fail cfg_err("${ctx}.db_type: expected string")
+            }
+            if s.trim().len() == 0u64 { fail cfg_err("${ctx}.db_type: must not be empty") }
+            db_type = .Some(s.trim())
+        } else if k == "column" {
+            let toml.Value.Str { v: s } = val else {
+                fail cfg_err("${ctx}.column: expected string")
+            }
+            let trimmed: str = s.trim()
+            if !trimmed.contains(".") {
+                fail cfg_err("${ctx}.column: expected 'table.column' format, got '${trimmed}'")
+            }
+            column = .Some(trimmed)
+        } else if k == "blood_type" {
+            let toml.Value.Str { v: s } = val else {
+                fail cfg_err("${ctx}.blood_type: expected string")
+            }
+            if s.trim().len() == 0u64 { fail cfg_err("${ctx}.blood_type: must not be empty") }
+            blood_type = .Some(s.trim())
+        } else if k == "nullable" {
+            let toml.Value.Bool { v: b } = val else {
+                fail cfg_err("${ctx}.nullable: expected boolean")
+            }
+            nullable = .Some(b)
+        } else {
+            fail cfg_err("${ctx}: unknown override key '${k}'")
+        }
+    }
+    let .Some(bt) = blood_type else {
+        fail cfg_err("${ctx}: missing required key 'blood_type'")
+    }
+    if db_type is .Some(_) && column is .Some(_) {
+        fail cfg_err("${ctx}: specify either 'db_type' or 'column', not both")
+    }
+    if db_type is .None && column is .None {
+        fail cfg_err("${ctx}: must specify either 'db_type' or 'column'")
+    }
+    TypeOverride { db_type, column, blood_type: bt, nullable }
+}
+
+priv fn parse_overrides_array(v: toml.Value, ctx: str) -> Vec<TypeOverride> fails { ConfigError } {
+    let toml.Value.Array { items } = v else {
+        fail cfg_err("${ctx}: expected array of tables ([[overrides]])")
+    }
+    let out: Vec<TypeOverride> = Vec.with_capacity<TypeOverride>(items.len())
+    for i in 0u64..items.len() {
+        out.push(parse_override(items[i], "${ctx}[${i}]")?)
+    }
+    out
+}
+
+priv fn parse_sql_package(v: toml.Value, ctx: str, shared_overrides: Vec<TypeOverride>) -> SqlPackageConfig fails { ConfigError } {
+    let toml.Value.Table { entries } = v else {
+        fail cfg_err("${ctx}: expected table")
+    }
+    let engine: Option<Engine> = .None
+    let schema: Option<Vec<str>> = .None
+    let queries: Option<Vec<str>> = .None
+    let out: Option<str> = .None
+    let namespace_name: Option<str> = .None
+    let emit_json_tags: bool = true
+    let emit_eq_show: bool = true
+    let emit_service: bool = true
+    let params_struct_threshold: u64 = 3u64
+    let strict_order_by: bool = false
+    let forbid_select_star: bool = false
+    let require_where_on_mutation: bool = true
+    let pkg_overrides: Vec<TypeOverride> = []
+
+    for i in 0u64..entries.len() {
+        let k: str = entries[i].key
+        let val: toml.Value = entries[i].value
+        if k == "engine" {
+            let toml.Value.Str { v: s } = val else {
+                fail cfg_err("${ctx}.engine: expected string")
+            }
+            let .Some(eng) = Engine.parse(s) else {
+                fail cfg_err("${ctx}.engine: unsupported engine '${s}' (expected postgresql, mysql, or sqlite)")
+            }
+            engine = .Some(eng)
+        } else if k == "schema" {
+            schema = .Some(parse_string_or_list(val, "schema", ctx)?)
+        } else if k == "queries" {
+            queries = .Some(parse_string_or_list(val, "queries", ctx)?)
+        } else if k == "out" {
+            let toml.Value.Str { v: s } = val else {
+                fail cfg_err("${ctx}.out: expected string")
+            }
+            let cleaned: str = clean_rel_path(s)
+            if !is_safe_rel_path(cleaned) {
+                fail cfg_err("${ctx}.out: unsafe or empty output directory '${s}'")
+            }
+            out = .Some(cleaned)
+        } else if k == "namespace" {
+            let toml.Value.Str { v: s } = val else {
+                fail cfg_err("${ctx}.namespace: expected string")
+            }
+            let trimmed: str = s.trim()
+            if !is_valid_namespace(trimmed) {
+                fail cfg_err("${ctx}.namespace: invalid Blood namespace '${trimmed}'")
+            }
+            namespace_name = .Some(trimmed)
+        } else if k == "emit_json_tags" {
+            let toml.Value.Bool { v: b } = val else {
+                fail cfg_err("${ctx}.emit_json_tags: expected boolean")
+            }
+            emit_json_tags = b
+        } else if k == "emit_eq_show" {
+            let toml.Value.Bool { v: b } = val else {
+                fail cfg_err("${ctx}.emit_eq_show: expected boolean")
+            }
+            emit_eq_show = b
+        } else if k == "emit_service" {
+            let toml.Value.Bool { v: b } = val else {
+                fail cfg_err("${ctx}.emit_service: expected boolean")
+            }
+            emit_service = b
+        } else if k == "params_struct_threshold" {
+            let toml.Value.Int { v: n } = val else {
+                fail cfg_err("${ctx}.params_struct_threshold: expected non-negative integer")
+            }
+            if n < 0i64 {
+                fail cfg_err("${ctx}.params_struct_threshold: must be >= 0")
+            }
+            params_struct_threshold = n.to_u64()
+        } else if k == "strict_order_by" {
+            let toml.Value.Bool { v: b } = val else {
+                fail cfg_err("${ctx}.strict_order_by: expected boolean")
+            }
+            strict_order_by = b
+        } else if k == "forbid_select_star" {
+            let toml.Value.Bool { v: b } = val else {
+                fail cfg_err("${ctx}.forbid_select_star: expected boolean")
+            }
+            forbid_select_star = b
+        } else if k == "require_where_on_mutation" {
+            let toml.Value.Bool { v: b } = val else {
+                fail cfg_err("${ctx}.require_where_on_mutation: expected boolean")
+            }
+            require_where_on_mutation = b
+        } else if k == "overrides" {
+            pkg_overrides = parse_overrides_array(val, "${ctx}.overrides")?
+        } else {
+            fail cfg_err("${ctx}: unknown configuration key '${k}'")
+        }
+    }
+
+    let .Some(eng) = engine else { fail cfg_err("${ctx}: missing required key 'engine'") }
+    let .Some(sch) = schema else { fail cfg_err("${ctx}: missing required key 'schema'") }
+    let .Some(qry) = queries else { fail cfg_err("${ctx}: missing required key 'queries'") }
+    let .Some(out_dir) = out else { fail cfg_err("${ctx}: missing required key 'out'") }
+    let ns: str = namespace_name ?? default_namespace_from_out(out_dir)
+
+    // Package-local overrides take precedence over shared top-level overrides.
+    let merged_overrides: Vec<TypeOverride> = Vec.with_capacity<TypeOverride>(pkg_overrides.len() + shared_overrides.len())
+    for i in 0u64..pkg_overrides.len() { merged_overrides.push(pkg_overrides[i].clone()) }
+    for i in 0u64..shared_overrides.len() { merged_overrides.push(shared_overrides[i].clone()) }
+
+    SqlPackageConfig {
+        engine: eng,
+        schema: sch,
+        queries: qry,
+        out: out_dir,
+        namespace_name: ns,
+        emit_json_tags,
+        emit_eq_show,
+        emit_service,
+        params_struct_threshold,
+        strict_order_by,
+        forbid_select_star,
+        require_where_on_mutation,
+        overrides: merged_overrides,
+    }
+}
+
+/// Parse and strictly validate a `bsqlc.toml` document.
+pub fn parse_config(text: str) -> Config fails { ConfigError } {
+    let doc: toml.Value = try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { line, col, msg, .. } => fail cfg_err("bsqlc.toml:${line}:${col}: ${msg}"),
+    }
+    let toml.Value.Table { entries } = doc else {
+        fail cfg_err("bsqlc.toml: root document must be a table")
+    }
+    let version: Option<str> = .None
+    let shared_overrides: Vec<TypeOverride> = []
+    let raw_sql_items: Vec<toml.Value> = []
+
+    for i in 0u64..entries.len() {
+        let k: str = entries[i].key
+        let val: toml.Value = entries[i].value
+        if k == "version" {
+            let toml.Value.Str { v: s } = val else {
+                fail cfg_err("bsqlc.toml: 'version' must be a string (e.g. version = \"1\")")
+            }
+            if s != "1" {
+                fail cfg_err("bsqlc.toml: unsupported version '${s}' (expected \"1\")")
+            }
+            version = .Some(s.clone())
+        } else if k == "overrides" {
+            let parsed: Vec<TypeOverride> = parse_overrides_array(val, "overrides")?
+            for j in 0u64..parsed.len() { shared_overrides.push(parsed[j].clone()) }
+        } else if k == "sql" || k == "queries" {
+            match val {
+                .Array { items } => {
+                    for j in 0u64..items.len() { raw_sql_items.push(items[j].clone()) }
+                },
+                .Table { .. } => {
+                    raw_sql_items.push(val.clone())
+                },
+                _ => fail cfg_err("bsqlc.toml: '${k}' must be a table ([${k}]) or array of tables ([[${k}]])"),
+            }
+        } else {
+            fail cfg_err("bsqlc.toml: unknown top-level key '${k}'")
+        }
+    }
+
+    let .Some(ver) = version else {
+        fail cfg_err("bsqlc.toml: missing required key 'version = \"1\"'")
+    }
+    if raw_sql_items.len() == 0u64 {
+        fail cfg_err("bsqlc.toml: expected at least one [[sql]] package entry")
+    }
+
+    let packages: Vec<SqlPackageConfig> = Vec.with_capacity<SqlPackageConfig>(raw_sql_items.len())
+    let seen_outs: Set<str> = Set.new<str>()
+    for i in 0u64..raw_sql_items.len() {
+        let pkg: SqlPackageConfig = parse_sql_package(raw_sql_items[i], "sql[${i}]", shared_overrides)?
+        let norm_out: str = ascii_lower(pkg.out)
+        if seen_outs.contains(norm_out) {
+            fail cfg_err("bsqlc.toml: duplicate output directory '${pkg.out}' across [[sql]] packages")
+        }
+        let _ = seen_outs.insert(norm_out)
+        packages.push(pkg)
+    }
+    Config { version: ver, packages }
+}
