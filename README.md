@@ -15,7 +15,36 @@ Write standard SQL migrations and annotated queries; `bsqlc` resolves your schem
 
 ## Quickstart
 
-### 1. Build `bsqlc`
+### 1. Use Without Installing (`blood run` — Go `go tool` / `go generate` Style)
+
+Because `bsqlc` is a pure-Blood package, your workspace can pin it in `package.lock` and invoke it via `blood run` with zero global binary installation:
+
+```blood
+// tools/package.blood (workspace member)
+Package {
+    name: "tools"
+    src: "."
+    deps: [
+        Dep { name: "bsqlc", source: .Git { url: "https://github.com/immannino/bsqlc.git", tag: "v0.1.1" }, caps: [.Env, .Fs, .Stdio] }
+    ]
+}
+
+// tools/bsqlc.blood — pass-through CLI shim
+namespace tools.bsqlc
+pub fn main() -> u8 { provide { std.sys.Host } { bsqlc.cli_main() } }
+```
+
+Then run directly from your workspace root (Blood compiles once and caches the binary):
+
+```sh
+blood run tools.bsqlc -- generate
+blood run tools.bsqlc -- check
+blood run tools.bsqlc -- vet --json
+```
+
+For multi-tool `go generate ./...` pipelines, call `bsqlc.exec(["generate", "--config", "bsqlc.toml"])` (returns `u8` exit status) or `bsqlc.run_cli(args)` (returns structured `Outcome { code, stdout, stderr }` without touching stdio).
+
+### 2. Or Build the Standalone CLI Binary
 
 Requires Blood `0.0.25` (`workspace.blood` pins `toolchain: "0.0.25"`).
 

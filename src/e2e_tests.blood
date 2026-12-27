@@ -94,3 +94,11 @@ test "cli_roundtrip_init_vet_schema_generate_check_and_prune" {
         assert run_cli(["check", "--config", cfg_path.clone()]).code == 0u8
     }
 }
+
+test "bsqlc exec programmatic helper returns exit codes cleanly" {
+    provide { std.sys.MemFs, std.sys.SystemStdio } {
+        assert exec(["version"]) == 0u8
+        assert exec(["help"]) == 0u8
+        assert exec(["unknown-subcommand"]) == 2u8
+    }
+}

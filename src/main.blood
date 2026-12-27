@@ -1,7 +1,7 @@
 /// `bsqlc`: predictable, type-safe SQL-to-Blood code generator CLI.
 namespace bsqlc;
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.1"
 
 priv const USAGE: str = "bsqlc ${VERSION} — type-safe SQL-to-Blood code generator (PostgreSQL, MySQL, SQLite)\n\nUSAGE:\n  bsqlc init [--engine postgresql|mysql|sqlite] [--dir DIR]\n  bsqlc generate [--config FILE] [--prune] [--json]\n  bsqlc check [--config FILE] [--json]\n  bsqlc vet [--config FILE] [--json]\n  bsqlc schema [--config FILE] [--json]\n  bsqlc version\n  bsqlc help\n\nEXIT CODES:\n  0  Success\n  1  Verification failed (drift/missing/stale in check, or errors in vet)\n  2  Usage, configuration, SQL parse, or I/O error"
 
@@ -673,25 +673,36 @@ pub fn run_cli(args: Vec<str>) -> Outcome needs { std.sys.Fs } {
     Outcome { code: 2u8, stderr: "bsqlc: unknown command '${cmd}'\n${USAGE}" }
 }
 
+/// Run `bsqlc` with explicit CLI arguments, writing stdout/stderr and returning the exit code.
+/// Useful for chaining `bsqlc` inside a workspace `tools/gen.blood` (`blood run`) pipeline.
+pub fn exec(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let out: Outcome = run_cli(args)
+    let write_failed: bool = false
+    if out.stdout.len() > 0u64 {
+        let bytes: [u8] = out.stdout
+        try {
+            std.sys.Stdio.write_out(bytes)?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("bsqlc: stdout write failed: ${err.kind}")
+                write_failed = true
+            },
+        }
+    }
+    if out.stderr.len() > 0u64 {
+        std.sys.Stdio.eprintln(out.stderr)
+    }
+    if write_failed && out.code == 0u8 { 1u8 } else { out.code }
+}
+
+/// Forward process arguments (`std.os.args()`) into `bsqlc.exec`.
+/// Lets any Blood workspace run `bsqlc` via `blood run` with zero global binary install.
+pub fn cli_main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    exec(std.os.args())
+}
+
 pub fn main() -> u8 {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
-        let args: Vec<str> = std.os.args()
-        let out: Outcome = run_cli(args)
-        let write_failed: bool = false
-        if out.stdout.len() > 0u64 {
-            let bytes: [u8] = out.stdout
-            try {
-                std.sys.Stdio.write_out(bytes)?
-            } catch {
-                err => {
-                    std.sys.Stdio.eprintln("bsqlc: stdout write failed: ${err.kind}")
-                    write_failed = true
-                },
-            }
-        }
-        if out.stderr.len() > 0u64 {
-            std.sys.Stdio.eprintln(out.stderr)
-        }
-        if write_failed && out.code == 0u8 { 1u8 } else { out.code }
+        cli_main()
     }
 }
