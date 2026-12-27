@@ -1,24 +1,63 @@
 {
+  "$schema": "https://raw.githubusercontent.com/hashgraph-online/awesome-blood/main/schema/blood-resource-v1.1.0.schema.json",
+  "specVersion": "1.1.0",
   "name": "bsqlc",
   "version": "0.1.0",
-  "kind": "tool",
-  "description": "Predictable, type-safe SQL-to-Blood code generator targeting PostgreSQL, MySQL, and SQLite",
-  "repository": "https://github.com/immannino/bsqlc",
+  "kind": "cli-tool",
+  "summary": "Deterministic SQL-to-Blood code generator and static query vet tool for PostgreSQL, MySQL, and SQLite schemas.",
+  "url": "https://github.com/immannino/bsqlc",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/immannino/bsqlc.git"
+  },
   "license": "MIT",
-  "toolchain": "0.0.25",
-  "entry": "bsqlc.main",
-  "ffi": false,
-  "capabilities": ["Env", "Fs", "Stdio"],
-  "dialects": ["postgresql", "mysql", "sqlite"],
-  "keywords": [
-    "blood",
+  "blood": {
+    "testedVersions": [
+      "0.0.25"
+    ],
+    "notes": "Tested on Blood 0.0.25 (macOS arm64, Linux x86_64, Linux arm64). Pre-alpha Blood releases may introduce breaking changes."
+  },
+  "platforms": [
+    "linux",
+    "macos"
+  ],
+  "maturity": "experimental",
+  "topics": [
     "sql",
     "sqlc",
     "codegen",
     "postgresql",
     "mysql",
     "sqlite",
-    "type-safe",
-    "database"
-  ]
+    "database",
+    "cli"
+  ],
+  "maintainers": [
+    {
+      "github": "immannino"
+    }
+  ],
+  "usage": {
+    "summary": "Build the bsqlc CLI with Blood, configure schemas and SQL queries in bsqlc.toml, then run generate, check, or vet.",
+    "commands": [
+      {
+        "label": "Build CLI",
+        "command": "blood build bsqlc.main -o target/bsqlc"
+      },
+      {
+        "label": "Generate Blood code",
+        "command": "bsqlc generate --config bsqlc.toml"
+      },
+      {
+        "label": "Verify CI sync",
+        "command": "bsqlc check --config bsqlc.toml"
+      }
+    ]
+  },
+  "safety": {
+    "notes": [
+      "Pure Blood with zero FFI and minimal capabilities (Env, Fs, Stdio); targets pre-alpha Blood 0.0.25.",
+      "Generated database queries rely on Blood's pkg/sql adapters; note upstream warnings on unaudited TLS/crypto when using sql.pg."
+    ]
+  }
 }
