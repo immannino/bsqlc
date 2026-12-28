@@ -1,7 +1,7 @@
 /// `bsqlc`: predictable, type-safe SQL-to-Blood code generator for PostgreSQL, MySQL, and SQLite.
 Package {
     name: "bsqlc"
-    version: "0.1.1"
+    version: "0.1.2"
     src: "src"
     entry: "bsqlc.main"
     caps: [.Env, .Fs, .Stdio]
