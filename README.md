@@ -2,7 +2,7 @@
 
 **bsqlc** is a predictable, configuration-first, type-safe SQL-to-Blood code generator for **PostgreSQL**, **MySQL**, and **SQLite** — inspired by Go's `sqlc`, Rust's `sqlx`, and Blood's `bproto`.
 
-Write standard SQL migrations and annotated queries; `bsqlc` resolves your schema catalog, infers exact Blood types and nullability (including `LEFT JOIN`, `COALESCE`, CTEs, PostgreSQL `ENUM`s, and `sqlc.slice`), checks queries statically with `vet`, and emits deterministic, lint-clean Blood `0.0.25` code backed by `pkg/sql` and a SHA-256 `bsqlc.manifest`.
+Write standard SQL migrations and annotated queries; `bsqlc` resolves your schema catalog, infers exact Blood types and nullability (including `LEFT JOIN`, `COALESCE`, CTEs, PostgreSQL `ENUM`s, and `sqlc.slice`), checks queries statically with `vet`, and emits deterministic, lint-clean Blood `0.0.26` code backed by `pkg/sql` and a SHA-256 `bsqlc.manifest`.
 
 - **Pure Blood, zero FFI, minimal capabilities** (`[.Env, .Fs, .Stdio]`, only dependency is `pkg/toml`).
 - **Multi-dialect**: PostgreSQL (`$1`, `::cast`, `$$...$$`, `CREATE TYPE ... AS ENUM`), MySQL (`` `ident` ``, `TINYINT(1)`, `UNSIGNED`, `?`), and SQLite (`[ident]`, `?`, `?1`, `RETURNING`).
@@ -25,7 +25,7 @@ Package {
     name: "tools"
     src: "."
     deps: [
-        Dep { name: "bsqlc", source: .Git { url: "https://github.com/immannino/bsqlc.git", tag: "v0.1.1" }, caps: [.Env, .Fs, .Stdio] }
+        Dep { name: "bsqlc", source: .Git { url: "https://github.com/immannino/bsqlc.git", tag: "v0.1.2" }, caps: [.Env, .Fs, .Stdio] }
     ]
 }
 
@@ -46,7 +46,7 @@ For multi-tool `go generate ./...` pipelines, call `bsqlc.exec(["generate", "--c
 
 ### 2. Or Build the Standalone CLI Binary
 
-Requires Blood `0.0.25` (`workspace.blood` pins `toolchain: "0.0.25"`).
+Requires Blood `0.0.26` (`workspace.blood` pins `toolchain: "0.0.26"`).
 
 ```sh
 blood build bsqlc.main -o target/bsqlc
@@ -139,7 +139,7 @@ For a query file like `queries/users.sql`, `bsqlc` generates:
 - `querier.gen.blood` — `pub service Querier` and `pub layer QuerierLive: Querier needs { sql.Db }`.
 - `bsqlc.manifest` — deterministic sorted manifest recording output SHA-256, source SHA-256, output path, and source list.
 
-See [examples/sqlite_app](examples/sqlite_app) for a complete runnable Blood `0.0.25` application tested against both `sql.sqlite.Memory` and a database-free `MockQuerier` layer.
+See [examples/sqlite_app](examples/sqlite_app) for a complete runnable Blood `0.0.26` application tested against both `sql.sqlite.Memory` and a database-free `MockQuerier` layer.
 
 ---
 

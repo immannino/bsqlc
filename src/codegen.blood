@@ -1,4 +1,4 @@
-/// Deterministic Blood `0.0.25` code generator (`models.gen.blood`, `<stem>.gen.blood`, `querier.gen.blood`).
+/// Deterministic Blood `0.0.26` code generator (`models.gen.blood`, `<stem>.gen.blood`, `querier.gen.blood`).
 namespace bsqlc;
 
 /// One generated Blood source file ready for manifest tracking and atomic emission.
