@@ -18,7 +18,7 @@ CREATE TABLE posts (
 """
 
 test "generated_queries_run_end_to_end_on_sqlite_memory" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         sql.exec_script(MIGRATION_SQL)?
 
         // Create users via generated Params struct + :returning_one
