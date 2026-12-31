@@ -1,17 +1,17 @@
 # AGENTS.md — `bsqlc`
 
-`bsqlc` is a pure-Blood (`0.0.28`), zero-FFI, deterministic SQL-to-Blood code generator targeting PostgreSQL, MySQL, and SQLite.
+`bsqlc` is a pure-Blood (`0.0.29`), zero-FFI, deterministic SQL-to-Blood code generator targeting PostgreSQL, MySQL, and SQLite.
 
 ## Repository layout
 
-- `workspace.blood` / `package.blood` — pinned to Blood `0.0.28`; depends only on `toml` (`caps: []`).
+- `workspace.blood` / `package.blood` — pinned to Blood `0.0.29`; depends only on `toml` (`caps: []`).
 - `src/dialect.blood` — `Engine` (`Postgresql`, `Mysql`, `Sqlite`), SQL-to-Blood type mapping, identifier escaping, and string quoting.
 - `src/config.blood` — strict `bsqlc.toml` parser & validator (rejects unknown keys and unsafe paths).
 - `src/lexer.blood` — multi-dialect SQL tokenizer, migration Down-section stripper (`-- +tofu Down`, `-- +goose Down`, `-- migrate:down`), and statement splitter.
 - `src/schema.blood` — DDL catalog (`CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `CREATE TYPE ... AS ENUM`, `ALTER TYPE`, `CREATE VIEW`).
 - `src/query.blood` — `-- name: <Name> :<cmd>` parser, CTE / `FROM` / `JOIN` nullability analyzer, projection/expression type inference, and parameter inference (`$1`, `?`, `?1`, `sqlc.arg`, `sqlc.narg`, `sqlc.slice`).
 - `src/vet.blood` — static SQL reliability and dialect mismatch linter.
-- `src/codegen.blood` — deterministic Blood `0.0.28` emitter (`models.gen.blood`, `<stem>.gen.blood`, `querier.gen.blood`).
+- `src/codegen.blood` — deterministic Blood `0.0.29` emitter (`models.gen.blood`, `<stem>.gen.blood`, `querier.gen.blood`).
 - `src/manifest.blood` — `bsqlc.manifest` SHA-256 verification, atomic writes, `--prune`, and `check`.
 - `src/main.blood` — CLI (`init`, `generate`, `check`, `vet`, `schema`, `version`, `help`) with `--json` output and exit codes `0`/`1`/`2`.
 - `src/*_tests.blood` — unit and end-to-end test suites.
