@@ -2,7 +2,7 @@
   "$schema": "https://raw.githubusercontent.com/hashgraph-online/awesome-blood/main/schema/blood-resource-v1.1.0.schema.json",
   "specVersion": "1.1.0",
   "name": "bsqlc",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "kind": "cli-tool",
   "summary": "Deterministic SQL-to-Blood code generator and static query vet tool for PostgreSQL, MySQL, and SQLite schemas.",
   "url": "https://github.com/immannino/bsqlc",
@@ -13,9 +13,9 @@
   "license": "MIT",
   "blood": {
     "testedVersions": [
-      "0.0.29"
+      "0.0.30"
     ],
-    "notes": "Tested on Blood 0.0.29 (macOS arm64, Linux x86_64, Linux arm64). Pre-alpha Blood releases may introduce breaking changes."
+    "notes": "Tested on Blood 0.0.30 (macOS arm64, Linux x86_64, Linux arm64). Pre-alpha Blood releases may introduce breaking changes. Linux arm64 and macOS arm64 need upstream Clang 18+ or Apple Clang 17+."
   },
   "platforms": [
     "linux",
@@ -56,8 +56,8 @@
   },
   "safety": {
     "notes": [
-      "Pure Blood with zero FFI and minimal capabilities (Env, Fs, Stdio); targets pre-alpha Blood 0.0.29.",
-      "Generated database queries rely on Blood's pkg/sql adapters; sql.sqlite needs .Random and std.sys.Random, and sql.pg needs tls.Tls and crypto.Crypto. Native Blood 0.0.29 backends are tls.awslc and crypto.awslc; crypto.awslc declares caps: [.Random]. Note upstream warnings on unaudited TLS/crypto when using sql.pg."
+      "Pure Blood with zero FFI and minimal capabilities (Env, Fs, Stdio); targets pre-alpha Blood 0.0.30.",
+      "Generated database queries rely on Blood's pkg/sql adapters; sql.sqlite needs .Random and std.sys.Random, and sql.pg needs tls.Tls and crypto.Crypto. Native Blood 0.0.30 backends are tls.awslc and crypto.awslc; crypto.awslc declares caps: [.Random]. Note upstream warnings on unaudited TLS/crypto when using sql.pg."
     ]
   }
 }

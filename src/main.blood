@@ -1,7 +1,7 @@
 /// `bsqlc`: predictable, type-safe SQL-to-Blood code generator CLI.
 namespace bsqlc;
 
-pub const VERSION: str = "0.1.5"
+pub const VERSION: str = "0.1.6"
 
 priv const USAGE: str = "bsqlc ${VERSION} — type-safe SQL-to-Blood code generator (PostgreSQL, MySQL, SQLite)\n\nUSAGE:\n  bsqlc init [--engine postgresql|mysql|sqlite] [--dir DIR]\n  bsqlc generate [--config FILE] [--prune] [--json]\n  bsqlc check [--config FILE] [--json]\n  bsqlc vet [--config FILE] [--json]\n  bsqlc schema [--config FILE] [--json]\n  bsqlc version\n  bsqlc help\n\nEXIT CODES:\n  0  Success\n  1  Verification failed (drift/missing/stale in check, or errors in vet)\n  2  Usage, configuration, SQL parse, or I/O error"
 
