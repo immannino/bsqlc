@@ -5,7 +5,7 @@ Report a vulnerability privately through
 Please do not open a public issue for it.
 
 Fixes go into a new release of the latest version only. `bsqlc` is early software for a
-pre-alpha language (`Blood 0.0.29`). It is pure Blood with zero FFI and uses `std.crypto.sha256`
+pre-alpha language (`Blood 0.0.30`). It is pure Blood with zero FFI and uses `std.crypto.sha256`
 only for deterministic manifest checksums of local source and generated files.
 
 Problems in Blood itself or its first-party packages (including unaudited pre-alpha cryptography

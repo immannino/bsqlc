@@ -18,7 +18,45 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install Blood 0.0.29
+      - name: Ensure Blood 0.0.30-compatible Clang on AArch64
+        run: |
+          set -euo pipefail
+          uname -sm
+          clang --version
+          os=$(uname -s)
+          arch=$(uname -m)
+          clang_major() {
+            "$1" --version | head -n 1 | sed -n 's/.*version \([0-9][0-9]*\).*/\1/p'
+          }
+          if [ "$os" = "Linux" ] && { [ "$arch" = "aarch64" ] || [ "$arch" = "arm64" ]; }; then
+            if command -v clang-18 >/dev/null 2>&1; then
+              echo "BLOOD_CC=$(command -v clang-18)" >> "$GITHUB_ENV"
+            elif command -v clang-19 >/dev/null 2>&1; then
+              echo "BLOOD_CC=$(command -v clang-19)" >> "$GITHUB_ENV"
+            else
+              sudo apt-get update
+              sudo apt-get install -y clang-18
+              echo "BLOOD_CC=$(command -v clang-18)" >> "$GITHUB_ENV"
+            fi
+          fi
+          if [ "$os" = "Darwin" ]; then
+            banner=$(clang --version | head -n 1)
+            major=$(clang_major clang)
+            apple=0
+            case "$banner" in
+              *"Apple clang"*) apple=1 ;;
+            esac
+            if { [ "$apple" -eq 1 ] && [ "$major" -ge 17 ]; } || { [ "$apple" -eq 0 ] && [ "$major" -ge 18 ]; }; then
+              echo "macOS Clang meets Blood 0.0.30 AArch64 floor"
+            else
+              brew_clang="$(brew --prefix llvm@18)/bin/clang"
+              if [ ! -x "$brew_clang" ]; then
+                brew install llvm@18
+              fi
+              echo "BLOOD_CC=$brew_clang" >> "$GITHUB_ENV"
+            fi
+          fi
+      - name: Install Blood 0.0.30
         run: |
           BLOOD_VERSION=$(sed -n 's/^ *toolchain: "\(.*\)"$/\1/p' workspace.blood)
           work=$(mktemp -d)
@@ -28,6 +66,8 @@ jobs:
       - name: Check, lint, test, and build bsqlc
         run: |
           blood --version
+          clang --version
+          if [ -n "${BLOOD_CC:-}" ]; then echo "BLOOD_CC=$BLOOD_CC"; "$BLOOD_CC" --version; fi
           blood pkg fetch
           blood check
           blood lint
